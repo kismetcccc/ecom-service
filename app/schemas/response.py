@@ -11,6 +11,7 @@ class IntentType(str, Enum):
     DELIVERY_EXCEPTION = "delivery_exception"  # 履约异常交叉诊断
     RETURN_REQUEST = "return_request"  # 退换货
     PRODUCT_CONSULT = "product_consult"  # 商品咨询
+    POLICY_CONSULT = "policy_consult"  # 政策咨询
     COMPLAINT = "complaint"  # 投诉
     AFTER_SALE = "after_sale"  # 售后服务
     PROMOTION = "promotion"  # 优惠活动

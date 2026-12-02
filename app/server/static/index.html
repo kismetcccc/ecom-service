@@ -590,7 +590,7 @@
     const intentLabels = {
       delivery_exception: '履约异常诊断',
       order_query: '订单查询', return_request: '退换货', product_consult: '商品咨询',
-      complaint: '投诉', after_sale: '售后服务', promotion: '优惠活动',
+      complaint: '投诉', after_sale: '售后服务', policy_consult: '政策咨询', promotion: '优惠活动',
       account: '账户问题', greeting: '打招呼', other: '其他'
     };
     const $ = id => document.getElementById(id);
@@ -773,11 +773,15 @@
             blocked: '答复未通过质检', unavailable: '答复质检暂不可用'
           };
           const reasonLabels = { REVIEW_TIMEOUT: '质检超时', REVIEW_RATE_LIMITED: '质检服务限流', REVIEW_UPSTREAM_ERROR: '质检服务连接异常' };
-          const label = result.quality_review.facts_only && result.quality_review.status === 'skipped'
-            ? '仅展示查询记录，政策与诊断结论待核实'
-            : result.quality_review.facts_only
-            ? `${reasonLabels[result.quality_review.reason_code] || '质检暂不可用'}：已展示查询记录，诊断结论待核实`
-            : reasonLabels[result.quality_review.reason_code] || reviewLabels[result.quality_review.status];
+          const {status, reason_code, facts_only} = result.quality_review;
+          let label = reasonLabels[reason_code] || reviewLabels[status];
+          if (facts_only && status === 'skipped') {
+            label = reason_code === 'VERIFIED_SHIPPING_POLICY'
+              ? '已核对运费原文'
+              : '仅展示查询记录，政策与诊断结论待核实';
+          } else if (facts_only) {
+            label = `${reasonLabels[reason_code] || '质检暂不可用'}：已展示查询记录，诊断结论待核实`;
+          }
           if (label) { review.textContent = label; body.appendChild(review); }
         }
         // MA-08/13：展示多诉求的“已回复/未核实”，不能把回答或建议人工误称为业务已办结。

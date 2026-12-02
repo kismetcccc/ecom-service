@@ -48,8 +48,35 @@ def test_policy_questions_never_start_return_workflow(query):
 
 
 @pytest.mark.parametrize("query", [
+    "订单满多少钱包邮？不满要收多少运费？",
+    "普通订单满 99 元就可以包邮吗？",
+    "下单满多少元才免运费？",
+    "普通订单的运费怎么收？",
+    "质量问题退货运费由谁承担？",
+])
+def test_shipping_policy_uses_knowledge_only_and_public_policy_label(query):
+    decision = _router_with_reply(AssertionError("router model must not run")).decide(query)
+    assert decision.source.startswith("rule:")
+    assert decision.intents == ("policy",)
+    assert MultiAgentOrchestrator._intent_from_decision(decision) == IntentType.POLICY_CONSULT
+    task, = build_plan(decision).tasks
+    assert task.agent == "presale" and task.required_tools == {"search_knowledge"}
+
+
+@pytest.mark.parametrize("query", [
+    "这单为什么不包邮？",
+    "ORD-20240115-001 的运费怎么算？",
+    "我的订单满多少钱包邮？",
+    "订单满多少包邮？另帮我查订单状态。",
+])
+def test_specific_or_additional_order_question_preserves_order_intent(query):
+    from app.multi_agent.router import infer_intents
+    assert set(infer_intents(query)) == {"order", "policy"}
+
+
+@pytest.mark.parametrize("query", [
     "我想退货，顺便了解退货政策", "帮我申请退款并查退款政策",
-    "了解退货政策后，帮我办理退货", "我要退款",
+    "了解退货政策后，帮我办理退货", "我要退款", "帮我申请退货，退货运费由谁承担？",
 ])
 def test_real_return_actions_are_not_erased_by_policy_words(query):
     from app.multi_agent.router import infer_intents

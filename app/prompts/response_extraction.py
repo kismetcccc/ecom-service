@@ -8,7 +8,8 @@ STRUCTURED_RESPONSE_PROMPT = """## 1. 角色定义
 - `intent` 主要依据用户原始输入判断，客服回复仅作为辅助上下文
 - 意图映射：
   - order_query：订单状态、发货或物流查询
-  - return_request：退货、退款、换货或退换货政策
+  - return_request：办理退货、退款或换货
+  - policy_consult：通用政策咨询，包括包邮门槛、运费规则、退换货条件
   - product_consult：商品信息、库存、选购或推荐
   - complaint：明确投诉、强烈不满、追责，或威胁消协/法律/媒体/监管升级
   - after_sale：维修、普通质量问题等未升级投诉的售后诉求
@@ -47,7 +48,7 @@ STRUCTURED_RESPONSE_JSON_PROMPT = STRUCTURED_RESPONSE_PROMPT + """
 
 当结构化输出协议不可用时，只输出合法 JSON，不加 markdown、解释或额外字段：
 {
-  "intent": "order_query|return_request|product_consult|complaint|after_sale|promotion|account|greeting|other",
+  "intent": "order_query|return_request|policy_consult|product_consult|complaint|after_sale|promotion|account|greeting|other",
   "confidence": 0.0,
   "reply": "客服回复原文",
   "requires_human": false,

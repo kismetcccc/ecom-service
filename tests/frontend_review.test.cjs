@@ -15,6 +15,7 @@ function page() {
       addEventListener(type, action) {this.listeners[type] = action;}, focus() {}, close() {},
       replaceChildren(...children) {this.children = children;},
       append(...children) {this.children.push(...children);},
+      appendChild(child) {this.children.push(child); return child;},
       prepend(...children) {this.children.unshift(...children);},
       setAttribute() {}, showModal() {},
       remove() {}, scrollHeight: 10,
@@ -37,9 +38,27 @@ function page() {
     record: (role, text) => {messages.push({role, text}); return {remove() {}, classList: {add() {}}, querySelector: () => ({classList: {add() {}}})};},
   });
   vm.runInContext(script, context);
+  const renderMessage = vm.runInContext('addMessage', context);
   vm.runInContext("addMessage = record; state.token = 'token-a';", context);
-  return {context, pending, messages, node};
+  return {context, pending, messages, node, renderMessage};
 }
+
+test('shipping excerpt review displays a policy-specific label only for verified facts', () => {
+  const {renderMessage} = page();
+  for (const [reason, status, label] of [
+    ['VERIFIED_SHIPPING_POLICY', 'skipped', '已核对运费原文'],
+    ['DETERMINISTIC_ORDER_READ', 'skipped', '仅展示查询记录，政策与诊断结论待核实'],
+    ['REVIEW_TIMEOUT', 'unavailable', '质检超时：已展示查询记录，诊断结论待核实'],
+  ]) {
+    const article = renderMessage('assistant', '答复', {
+      intent: 'policy_consult', confidence: 0.99, requires_human: false,
+      quality_review: {mode: 'enforce', facts_only: true, status, reason_code: reason},
+    });
+    const body = article.children[1];
+    assert.equal(body.children[1].children[0].textContent, '意图：政策咨询');
+    assert.equal(body.children[2].textContent, label);
+  }
+});
 
 test('late chat response is ignored after a session switch', async () => {
   const p = page();

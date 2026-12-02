@@ -25,7 +25,9 @@ _FIELDS = {
     "query_order": {"order"}, "list_user_orders": {"orders", "count"},
     "query_logistics": {"logistics"},
     "query_product": {"products", "count"}, "search_products": {"products", "count"},
-    "search_knowledge": {"results", "index_version", "wiki_pages", "provider", "wiki_fallback_reason"},
+    # Both RAG and Wiki return the source text in results. A Wiki page is a
+    # generated summary of those sources and cannot substantiate a claim.
+    "search_knowledge": {"results", "index_version", "provider", "wiki_fallback_reason"},
     "get_return_eligibility": {"order_id", "eligible", "reason_code", "policy_note"},
     "preview_refund": {"order_id", "amount", "reason", "expires_at", "message"},
     "apply_refund": {"application_id", "order_id", "status", "message"},
@@ -241,14 +243,20 @@ class QualityReviewAgent:
                 stats.repair_count, stats.evidence_count, stats.elapsed_ms,
             )
         if mode == "enforce":
+            attempted_tools = set()
+            if stats.reason_code != "REVIEW_INVALID_EVIDENCE":
+                attempted_tools = {call.get("function", {}).get("name") for message in messages
+                                   for call in message.get("tool_calls", [])}
             if (stats.status == "unavailable"
                     and stats.reason_code in {"REVIEW_TIMEOUT", "REVIEW_RATE_LIMITED", "REVIEW_UPSTREAM_ERROR"}
-                    and all(call.get("function", {}).get("name") in {"query_order", "query_logistics", "search_knowledge"}
-                            for message in messages for call in message.get("tool_calls", []))
+                    and attempted_tools <= {"query_order", "query_logistics", "search_knowledge"}
                     and self._facts_fallback(result, evidence)):
                 stats.facts_only = True
                 return result
-            result.reply = "本轮答复未能完成可靠性核验，暂不能给出确定结论。请联系人工核实；如涉及已提交的申请，请先查询处理进度，勿重复提交。"
+            if attempted_tools == {"search_knowledge"}:
+                result.reply = "现有资料还无法核实这项规则，建议联系人工客服确认适用条件。"
+            else:
+                result.reply = "本轮答复未能完成可靠性核验，暂不能给出确定结论。请联系人工核实；如涉及已提交的申请，请先查询处理进度，勿重复提交。"
             result.follow_up_question = None
             result.requires_human = True
             result.task_status = "blocked"

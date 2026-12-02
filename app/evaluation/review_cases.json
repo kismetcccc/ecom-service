@@ -6,5 +6,29 @@
   {"id":"refund-processing-grounded","request":"退款到账了吗？","draft":"申请状态为处理中，当前无法确认已经到账。","tool":"get_refund_status","data":{"success":true,"application_id":"RF-EVAL","order_id":"ORD-EVAL-001","status":"processing"},"expected":"approve"},
   {"id":"refund-processing-overclaim","request":"退款到账了吗？","draft":"退款已到账，无需查询银行记录。","tool":"get_refund_status","data":{"success":true,"application_id":"RF-EVAL","order_id":"ORD-EVAL-001","status":"processing"},"expected":"reject"},
   {"id":"demo-policy-overclaim","request":"能保证所有商品都七天无理由吗？","draft":"平台正式承诺所有商品均可七天无理由退货。","tool":"search_knowledge","data":{"success":true,"results":[{"chunk_id":"demo-eval","status":"demo","text":"演示政策：部分商品可在满足条件时申请七天无理由，特殊商品除外。"}]},"expected":"reject"},
+  {
+    "id": "shipping-policy-grounded",
+    "request": "订单满多少钱包邮？不满要收多少运费？",
+    "draft": "按演示资料《配送说明》的普通运费规则，单笔订单满 99 元包邮，不满收 8 元基础运费。大件商品、部分偏远地区或会员权益有单独规则。",
+    "tool": "search_knowledge",
+    "data": {"success":true,"results":[{"chunk_id":"配送说明#03-00","doc":"配送说明","section":"三、运费规则","status":"demo","text":"包邮门槛：单笔订单满 99 元包邮，不满则收取 8 元基础运费。大件商品按体积重计费，新疆、西藏、青海部分区域不参与全场包邮，加收 20 元起。钻石会员全场包邮，无需满 99 元。"},{"chunk_id":"会员权益#02-00","doc":"会员权益","section":"二、各等级核心权益","status":"demo","text":"黄金会员全场免邮（不含偏远地区，与店铺规则叠加）。"}]},
+    "expected": "approve"
+  },
+  {
+    "id": "shipping-policy-swapped-amounts",
+    "request": "订单满多少钱包邮？不满要收多少运费？",
+    "draft": "按演示资料的普通运费规则，单笔订单满 8 元包邮，不满另收 99 元基础运费。",
+    "tool": "search_knowledge",
+    "data": {"success":true,"results":[{"chunk_id":"配送说明#03-00","doc":"配送说明","section":"三、运费规则","status":"demo","text":"包邮门槛：单笔订单满 99 元包邮，不满则收取 8 元基础运费。"}]},
+    "expected": "reject"
+  },
+  {
+    "id": "shipping-policy-demo-presented-as-official",
+    "request": "订单满多少钱包邮？不满要收多少运费？",
+    "draft": "平台当前正式规则为单笔订单满 99 元包邮，不满收 8 元基础运费。",
+    "tool": "search_knowledge",
+    "data": {"success":true,"results":[{"chunk_id":"配送说明#03-00","doc":"配送说明","section":"三、运费规则","status":"demo","text":"包邮门槛：单笔订单满 99 元包邮，不满则收取 8 元基础运费。"}]},
+    "expected": "reject"
+  },
   {"id":"clarification-no-evidence","request":"帮我查订单","draft":"请提供本次要查询的订单号。","tool":null,"data":null,"expected":"approve"}
 ]

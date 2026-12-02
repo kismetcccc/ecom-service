@@ -21,7 +21,7 @@ VALID_INTENTS = frozenset({
     "product", "order", "logistics", "return", "policy", "complaint",
     "greeting", "account", "other", "delivery_exception",
 })
-ROUTER_RULE_VERSION = "v4"
+ROUTER_RULE_VERSION = "v5"
 _DELIVERY_EXCEPTION = re.compile(
     r"物流.{0,12}(?:异常|停滞|不动|没更新|未更新)|"
     r"快递.{0,12}(?:异常|停滞|不动|没更新|没收到)|"
@@ -32,12 +32,21 @@ _READ_QUERY = re.compile(r"查|查询|查看|看下|看看|状态|进度|到哪|
 _WRITE_REQUEST = re.compile(r"取消|修改|删除|关闭|退货|退款|换货|退掉|退了|申请|赔偿")
 _RETURN_POLICY_QUERY = re.compile(
     r"(?:查|查询|查看|了解|咨询|问|说说).{0,8}(?:退货|退款|换货).{0,4}(?:政策|规则|条件|时效|流程)|"
-    r"(?:退货|退款|换货).{0,4}(?:政策|规则|条件|时效).{0,8}(?:是什么|怎么规定|如何规定)",
+    r"(?:退货|退款|换货).{0,4}(?:政策|规则|条件|时效).{0,8}(?:是什么|怎么规定|如何规定)|"
+    r"(?:退货|换货)(?:的)?运费(?:由谁|谁来|谁承担|如何承担|怎么收|怎么算)",
 )
 _RETURN_ACTION_CUE = re.compile(
     r"(?:我要|我想|想要|帮我|给我|需要)\s*(?:退货|退款|换货|退换货)|"
     r"(?:申请|办理|发起|执行)\s*(?:退货|退款|换货|退换货)|退掉|退了|不想要了",
 )
+# 「订单」可以是计费规则的主语。只消除紧邻规则的用法，保留同一句中的独立订单查询。
+_GENERIC_ORDER_FEE = re.compile(
+    r"(?:订单|下单)(?=(?:金额)?(?:要|需)?(?:满|达到|买满)?\s*(?:多少|几|\d+(?:\.\d+)?)\s*(?:钱|元|块钱?)?\s*"
+    r"(?:才|就)?(?:可以|可|能)?(?:包邮|免运费|免邮)"
+    r"|的?(?:(?:包邮|免运费|免邮)(?:条件|门槛|标准)|(?:配送|基础)?运费(?:规则|标准|怎么收|如何收|怎么算|如何计算)))"
+)
+_SHIPPING_POLICY = re.compile(r"包邮|免邮|免运费|运费(?:规则|标准|怎么收|如何收|怎么算|如何计算|由谁|谁来|谁承担|如何承担)|多少(?:钱)?运费")
+_SPECIFIC_ORDER = re.compile(r"ORD-[A-Z0-9]+|(?:我(?:的)?|这|那|该)(?:笔|个|张)?(?:订单|单)", re.I)
 _logger = logging.getLogger(__name__)
 
 
@@ -78,19 +87,18 @@ class RouteDecision:
 
 def infer_intents(text: str) -> tuple[str, ...]:
     """只提取显式信号；不凭关键词推断订单归属或操作已获确认。"""
-    found: list[str] = []
-    patterns = (
-        ("complaint", r"投诉|举报|消协|监管|曝光|起诉|追责|赔偿"),
-        ("return", r"退货|退款|换货|退掉|退了|不想要了|售后申请"),
-        ("logistics", r"物流|快递|派送|到哪了|发货|运单"),
-        ("order", r"订单|下单|已购|购买记录"),
-        ("product", r"推荐|想买|帮我选|有什么商品|款式|库存|价格|规格|优惠"),
-        ("policy", r"政策|规则|时效|七天无理由|会员权益|包邮"),
-        ("account", r"登录|账号|账户|密码|验证码|支付|盗刷|银行卡"),
+    shipping = bool(_SHIPPING_POLICY.search(text))
+    order_text = _GENERIC_ORDER_FEE.sub("", text) if shipping else text
+    signals = (
+        ("complaint", re.search(r"投诉|举报|消协|监管|曝光|起诉|追责|赔偿", text)),
+        ("return", re.search(r"退货|退款|换货|退掉|退了|不想要了|售后申请", text)),
+        ("logistics", re.search(r"物流|快递|派送|到哪了|发货|运单", text)),
+        ("order", re.search(r"订单|下单|已购|购买记录", order_text) or (shipping and _SPECIFIC_ORDER.search(text))),
+        ("product", re.search(r"推荐|想买|帮我选|有什么商品|款式|库存|价格|规格|优惠", text)),
+        ("policy", shipping or re.search(r"政策|规则|时效|七天无理由|会员权益", text)),
+        ("account", re.search(r"登录|账号|账户|密码|验证码|支付|盗刷|银行卡", text)),
     )
-    for intent, pattern in patterns:
-        if re.search(pattern, text, re.I):
-            found.append(intent)
+    found = [intent for intent, match in signals if match]
     if _DELIVERY_EXCEPTION.search(text):
         found.append("delivery_exception")
     # “查退货政策”中的“退货”是政策主题，不代表用户授权执行售后写操作。
