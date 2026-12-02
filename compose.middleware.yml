@@ -1,0 +1,57 @@
+name: ecom-service-agent-middleware
+
+services:
+  postgres:
+    image: postgres:16.14-trixie
+    environment:
+      POSTGRES_DB: ecom
+      POSTGRES_USER: ecom
+      POSTGRES_PASSWORD: ${ECOM_POSTGRES_PASSWORD:?Set ECOM_POSTGRES_PASSWORD in .env.middleware}
+    ports:
+      - "127.0.0.1:${ECOM_POSTGRES_PORT:-15432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -v ON_ERROR_STOP=1 -qc 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.2-management
+    hostname: ecom-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ecom
+      RABBITMQ_DEFAULT_PASS: ${ECOM_RABBITMQ_PASSWORD:?Set ECOM_RABBITMQ_PASSWORD in .env.middleware}
+      RABBITMQ_DEFAULT_VHOST: ecom
+    ports:
+      - "127.0.0.1:${ECOM_RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${ECOM_RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 8s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  rabbitmq-init:
+    image: python:3.12-slim
+    command: ["python", "/init/rabbitmq_topology.py"]
+    environment:
+      RABBITMQ_PASSWORD: ${ECOM_RABBITMQ_PASSWORD:?Set ECOM_RABBITMQ_PASSWORD in .env.middleware}
+    volumes:
+      - ./deploy/rabbitmq_topology.py:/init/rabbitmq_topology.py:ro
+      - ./deploy/rabbitmq-definitions.json:/init/rabbitmq-definitions.json:ro
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  postgres_data:
+  rabbitmq_data:

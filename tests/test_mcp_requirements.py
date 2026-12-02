@@ -283,6 +283,7 @@ def test_refund_http_confirmation_and_status(tmp_path, monkeypatch):
 
 def test_streamable_http_tool_discovery_and_identity(tmp_path, monkeypatch):
     """Exercise the installed MCP SDK over a real local HTTP connection."""
+    from urllib.request import urlopen
     from app.mcp_client import MCPClient
     from app.server.auth import AuthService
 
@@ -314,6 +315,8 @@ def test_streamable_http_tool_discovery_and_identity(tmp_path, monkeypatch):
                 time.sleep(0.1)
         else:
             raise AssertionError("MCP server startup timed out")
+        with urlopen(f"http://127.0.0.1:{port}/health/ready", timeout=2) as ready:
+            assert json.load(ready) == {"status": "ready"}
         client = MCPClient(f"http://127.0.0.1:{port}/mcp")
         try:
             tools = client.connect()

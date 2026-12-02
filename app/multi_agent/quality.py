@@ -18,6 +18,7 @@ from app.config.settings import settings
 from app.prompts.agent_quality import REVIEW_PROMPT, REPAIR_PROMPT
 from app.schemas.response import IntentType, QualityReview
 from app.server.middleware import request_id_var
+from app.chat_progress import publish_stage
 
 
 _logger = logging.getLogger(__name__)
@@ -191,6 +192,7 @@ class QualityReviewAgent:
             stats.reason_code = "DETERMINISTIC_OR_BLOCKED"
             stats.facts_only = any(item.reason_code == "FACTS_ONLY_POLICY_UNAVAILABLE" for item in result.task_outcomes)
             return result
+        publish_stage("review")
         deadline = started + settings.multi_agent_review_budget_seconds
         evidence = []
         try:

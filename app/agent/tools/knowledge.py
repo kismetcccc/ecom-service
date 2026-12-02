@@ -72,21 +72,37 @@ def _create_retriever(backend_name: str) -> KnowledgeRetriever:
 
 def _configure_retriever(embedder, backend) -> KnowledgeRetriever:
     """Production and evaluation share one retrieval configuration."""
-    from app.agent.rag.reranker import get_reranker
-
     return KnowledgeRetriever(
         embedder=embedder, backend=backend,
         mode=settings.rag_retrieval_mode,
         candidate_k=settings.rag_candidate_k, rrf_k=settings.rag_rrf_k,
         allow_demo=settings.rag_allow_demo_policies,
-        reranker=get_reranker(
-            settings.rag_rerank_model, settings.rag_rerank_device,
-            settings.rag_rerank_batch_size, settings.rag_rerank_max_length,
-            settings.rag_rerank_local_files_only,
-        ) if settings.rag_rerank_enabled and settings.rag_retrieval_mode == "hybrid" else None,
+        reranker=_configured_reranker(),
         rerank_top_n=settings.rag_rerank_top_n,
         rerank_failure_mode=settings.rag_rerank_failure_mode,
     )
+
+
+def _configured_reranker():
+    if settings.rag_rerank_enabled and settings.rag_retrieval_mode == "hybrid":
+        from app.agent.rag.reranker import get_reranker
+        return get_reranker(settings.rag_rerank_model, settings.rag_rerank_device,
+                            settings.rag_rerank_batch_size, settings.rag_rerank_max_length,
+                            settings.rag_rerank_local_files_only)
+    return None
+
+
+def start_mcp_reranker_warmup():
+    if not settings.rag_rerank_preload:
+        return None
+    from app.agent.wiki_runtime import read_state
+    try:
+        if read_state().mode == "wiki":
+            return None
+    except (ValueError, OSError):
+        return None
+    reranker = _configured_reranker()
+    return reranker.start_local_warmup() if reranker else None
 
 
 def _get_retriever() -> KnowledgeRetriever:

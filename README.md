@@ -1,5 +1,13 @@
 # 并夕夕 · 小飞智能客服
 
+## Ragas 开发集评测
+
+可选评测入口：`python -m app.scripts.evaluate_ragas --live --output reports/ragas-dev-new.json`。
+使用已有开发集的可回答政策题，对比 Dense、BM25、RRF、Cross-encoder，保留
+Recall@3、MRR@3、nDCG@3，并新增忠实度、上下文召回、回答相关性。
+真实运行会调用配置的模型服务并产生费用；安装、样本口径和报告说明见
+[Ragas 评测文档](app/evaluation/RAGAS.md)。
+
 ## RAG 最终检索链路：BM25 + Dense + RRF + Cross-encoder
 
 RAG 默认采用双路召回：BM25 使用中文单字/双字组合及完整英文、数字、SKU 词元；Dense 复用原有 Embedding 与向量后端。两路各取 40 个候选，按 chunk_id 去重，以 `sum(1 / (60 + rank))` 做 RRF 融合，再对前 20 个候选使用 `BAAI/bge-reranker-base` 联合编码问题和片段重排，返回工具要求的 Top-K。政策有效性在融合前和工具输出前检查，原证据引用逻辑保留。
@@ -183,7 +191,10 @@ docker compose -f compose.qdrant.yml up -d
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q tests/test_qdrant_backend.py tests/test_rag_policy_evidence.py tests/test_frontend.py tests/test_mcp_requirements.py
+.\.venv\Scripts\python.exe -m pytest -q tests/test_evaluation.py tests/test_skills.py
 ```
+
+评测与技能回归默认使用固定的模型响应和隔离的工具数据。需要用当前配置的模型复测订单轨迹、评分、双层评测和技能调用时，运行 `python -m pytest -q -m live_model tests/test_evaluation.py tests/test_skills.py`。
 
 `tests/test_rag.py`、`tests/test_agent.py` 等部分端到端测试可能调用真实模型/Embedding API，不应把 `pytest` 全量运行视为零成本离线检查。离线 Agent 评估入口是 `.\.venv\Scripts\python.exe -m app.scripts.run_eval --help`；其沙箱与 Judge 配置应按实际成本选择。
 

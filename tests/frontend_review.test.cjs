@@ -27,20 +27,29 @@ function page() {
     return {getItem: key => values.get(key) || null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key)};
   };
   const pending = [];
+  const requests = [];
   const messages = [];
+  const progress = [];
   const context = vm.createContext({
-    Headers, AbortController, console, localStorage: storage(), sessionStorage: storage(),
+    Headers, AbortController, AbortSignal, ReadableStream, TextDecoder, console,
+    localStorage: storage(), sessionStorage: storage(),
     setTimeout: () => 1, clearTimeout() {}, setInterval() {},
     document: {getElementById: node, createElement: () => node(Symbol()), querySelectorAll: () => [], querySelector: () => null},
-    fetch: (url) => url === '/health/ready'
-      ? Promise.resolve(new Response(JSON.stringify({active_sessions: 0, capabilities: {}})))
-      : new Promise(resolve => pending.push(resolve)),
-    record: (role, text) => {messages.push({role, text}); return {remove() {}, classList: {add() {}}, querySelector: () => ({classList: {add() {}}})};},
+    fetch: (url, options) => {
+      if (url === '/health/ready') return Promise.resolve(new Response(JSON.stringify({active_sessions: 0, capabilities: {}})));
+      requests.push(options);
+      return new Promise(resolve => pending.push(resolve));
+    },
+    record: (role, text) => {
+      messages.push({role, text});
+      const bubble = {classList: {add() {}}, setAttribute() {}, set textContent(label) {progress.push(label);}};
+      return {remove() {}, classList: {add() {}}, querySelector: () => bubble};
+    },
   });
   vm.runInContext(script, context);
   const renderMessage = vm.runInContext('addMessage', context);
   vm.runInContext("addMessage = record; state.token = 'token-a';", context);
-  return {context, pending, messages, node, renderMessage};
+  return {context, pending, requests, messages, progress, node, renderMessage};
 }
 
 test('shipping excerpt review displays a policy-specific label only for verified facts', () => {
@@ -58,6 +67,83 @@ test('shipping excerpt review displays a policy-specific label only for verified
     assert.equal(body.children[1].children[0].textContent, '意图：政策咨询');
     assert.equal(body.children[2].textContent, label);
   }
+});
+
+function beginStream(p) {
+  let stream;
+  const response = new Response(new ReadableStream({start(controller) {stream = controller;}}), {
+    headers: {'Content-Type': 'application/x-ndjson'},
+  });
+  p.pending.shift()(response);
+  return stream;
+}
+
+test('chat streams progress before one final reply across split UTF-8 and JSON boundaries', async () => {
+  const p = page();
+  const done = vm.runInContext("sendMessage('question')", p.context);
+  assert.equal(p.requests[0].headers.get('Accept'), 'application/x-ndjson');
+  const stream = beginStream(p);
+  const encode = line => new TextEncoder().encode(line);
+  stream.enqueue(encode('{"type":"accepted","mode":"multi"}\n{"type":"status","stage":"review"}\n'));
+  await new Promise(setImmediate);
+  assert.deepEqual(p.progress, ['请求已接收', '正在核对答复']);
+  const reply = encode('{"type":"final","data":{"result":{"reply":"已核对"}}}\n');
+  for (const byte of reply) stream.enqueue(Uint8Array.of(byte));
+  stream.close();
+  await done;
+  assert.equal(p.messages.filter(m => m.text === '已核对').length, 1);
+});
+
+test('missing final or in-band error restores draft without issuing a second POST', async () => {
+  for (const end of ['', '{"private":"unfinished', '{"type":"error","detail":"审核暂不可用","status":502,"request_id":"req-3"}\n']) {
+    const p = page();
+    const done = vm.runInContext("sendMessage('check this')", p.context);
+    const stream = beginStream(p);
+    stream.enqueue(new TextEncoder().encode('{"type":"accepted"}\n' + end));
+    stream.close();
+    await done;
+    assert.equal(p.node('message').value, 'check this');
+    assert.equal(p.requests.length, 1);
+    assert.ok(p.messages.some(m => m.text.includes(end.includes('req-3') ? 'req-3' : '传输不完整')));
+    assert.ok(!p.messages.some(m => m.text.includes('unfinished')));
+  }
+});
+
+test('deadline still covers the body after the streaming headers and acceptance arrive', async () => {
+  const p = page();
+  const deadline = new AbortController();
+  p.context.AbortSignal = {timeout: () => deadline.signal, any: signals => AbortSignal.any(signals)};
+  const done = vm.runInContext("sendMessage('slow question')", p.context);
+  const stream = beginStream(p);
+  const signal = p.requests[0].signal;
+  signal.addEventListener('abort', () => stream.error(signal.reason), {once: true});
+  stream.enqueue(new TextEncoder().encode('{"type":"accepted"}\n'));
+  await new Promise(setImmediate);
+  deadline.abort(new DOMException('deadline', 'TimeoutError'));
+  await done;
+  assert.equal(p.node('message').value, 'slow question');
+  assert.equal(p.requests.length, 1);
+  assert.ok(p.messages.some(m => m.text.includes('后端可能仍在处理')));
+});
+
+test('switching account aborts a stream without unlocking its successor or displaying old progress', async () => {
+  const p = page();
+  const old = vm.runInContext("sendMessage('old question')", p.context);
+  const stream = beginStream(p);
+  stream.enqueue(new TextEncoder().encode('{"type":"accepted"}\n'));
+  await new Promise(setImmediate);
+  vm.runInContext("state.userId='new-user'; state.token='new-token'; clearScreen()", p.context);
+  assert.ok(p.requests[0].signal.aborted);
+  const next = vm.runInContext("sendMessage('new question')", p.context);
+  stream.enqueue(new TextEncoder().encode('{"type":"status","stage":"memory"}\n{"type":"final","data":{"result":{"reply":"old reply"}}}\n'));
+  stream.close();
+  await old;
+  assert.ok(!p.progress.includes('正在整理本轮记忆'));
+  assert.ok(!p.messages.some(m => m.text === 'old reply'));
+  assert.ok(vm.runInContext('state.busy', p.context));
+  p.pending.shift()(new Response(JSON.stringify({result: {reply: 'new reply'}})));
+  await next;
+  assert.ok(p.messages.some(m => m.text === 'new reply'));
 });
 
 test('late chat response is ignored after a session switch', async () => {

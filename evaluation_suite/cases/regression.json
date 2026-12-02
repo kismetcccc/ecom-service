@@ -1,0 +1,16 @@
+{
+  "manual_modules": [
+    "test_agent.py",
+    "test_conversation_management.py",
+    "test_mcp.py",
+    "test_memory.py",
+    "test_multi_agent.py",
+    "test_rag.py",
+    "test_react_agent.py"
+  ],
+  "node_suites": [
+    "tests/frontend_review.test.cjs",
+    "tests/quality_dashboard.test.cjs",
+    "tests/shopping_frontend.test.cjs"
+  ]
+}

@@ -19,6 +19,7 @@ from openai import OpenAI
 from app.agent.memory.extraction import extract_long_term_facts
 from app.agent.memory.privacy import MemoryCipher, filter_memory_text
 from app.agent.memory.store import MemoryStateStore
+from app.database import postgres
 
 
 DEFAULT_TTL_DAYS = {
@@ -122,7 +123,7 @@ class LongTermMemory:
             return
 
         # MR-14：兼容旧版加密/明文 JSON，迁移成功后删除旧文件。
-        if not self.memory_path.exists():
+        if postgres.enabled() or not self.memory_path.exists():
             return
         try:
             data = self.cipher.decrypt_json(self.memory_path.read_bytes())
@@ -171,7 +172,7 @@ class LongTermMemory:
         self.processed_checkpoint_ids = data.get("processed_checkpoint_ids", [])
         self.memory_audit = list(data.get("memory_audit", []))[-500:]
 
-    def save(self) -> None:
+    def save(self, checkpoint_claim: tuple[str, str] | None = None) -> None:
         """MR-14：在 SQLite 排他事务内与最新状态合并，避免多进程丢更新。"""
         payload = {
             "version": 1,
@@ -190,6 +191,7 @@ class LongTermMemory:
             self.cipher.encrypt_json,
             self._merge_payloads,
             expected_generation=self.generation,
+            checkpoint_claim=checkpoint_claim,
         )
         self._apply_payload(merged)
 
@@ -338,6 +340,7 @@ class LongTermMemory:
         summary: Optional[str],
         checkpoint_id: str = "",
         source_session: str = "",
+        checkpoint_claim: tuple[str, str] | None = None,
     ) -> dict:
         """从会话消息中提取长期记忆事实并保存。"""
         if not messages and not summary:
@@ -363,7 +366,10 @@ class LongTermMemory:
         if checkpoint_id:
             self.processed_checkpoint_ids.append(checkpoint_id)
 
-        self.save()
+        if checkpoint_claim:
+            self.save(checkpoint_claim)
+        else:
+            self.save()
         telemetry["facts_created"] = sum(
             fact.id not in before_ids for fact in self.facts
         )
@@ -567,7 +573,8 @@ class LongTermMemory:
         self.memory_audit = []
         self.store.delete(self.user_id)
         self.generation = self.store.generation(self.user_id)
-        self.memory_path.unlink(missing_ok=True)
+        if not postgres.enabled():
+            self.memory_path.unlink(missing_ok=True)
 
     def exists(self) -> bool:
-        return self.store.exists(self.user_id) or self.memory_path.exists()
+        return self.store.exists(self.user_id) or (not postgres.enabled() and self.memory_path.exists())

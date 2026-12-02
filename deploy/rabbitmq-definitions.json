@@ -1,0 +1,52 @@
+{
+  "exchanges": [
+    {"name": "memory.checkpoints", "vhost": "ecom", "type": "direct", "durable": true, "auto_delete": false, "internal": false, "arguments": {}}
+  ],
+  "queues": [
+    {
+      "name": "memory.checkpoint",
+      "vhost": "ecom",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-dead-letter-exchange": "memory.checkpoints",
+        "x-dead-letter-routing-key": "dead"
+      }
+    },
+    {
+      "name": "memory.checkpoint.retry",
+      "vhost": "ecom",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "quorum",
+        "x-message-ttl": 30000,
+        "x-dead-letter-exchange": "memory.checkpoints",
+        "x-dead-letter-routing-key": "run"
+      }
+    },
+    {
+      "name": "memory.checkpoint.dead",
+      "vhost": "ecom",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {"x-queue-type": "quorum"}
+    }
+  ],
+  "bindings": [
+    {"source": "memory.checkpoints", "vhost": "ecom", "destination": "memory.checkpoint", "destination_type": "queue", "routing_key": "run", "arguments": {}},
+    {"source": "memory.checkpoints", "vhost": "ecom", "destination": "memory.checkpoint.retry", "destination_type": "queue", "routing_key": "retry", "arguments": {}},
+    {"source": "memory.checkpoints", "vhost": "ecom", "destination": "memory.checkpoint.dead", "destination_type": "queue", "routing_key": "dead", "arguments": {}}
+  ],
+  "policies": [
+    {
+      "vhost": "ecom",
+      "name": "checkpoint-dead-letter-delivery",
+      "pattern": "^memory\\.checkpoint(\\.retry)?$",
+      "apply-to": "quorum_queues",
+      "definition": {"dead-letter-strategy": "at-least-once", "overflow": "reject-publish"},
+      "priority": 0
+    }
+  ]
+}

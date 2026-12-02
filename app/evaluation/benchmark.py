@@ -17,12 +17,14 @@ from app.evaluation.statistics import percentile, rate
 
 ROOT = Path(__file__).resolve().parents[2]
 SUITES = {
-    "react": ["tests/test_prompt_contracts.py", "tests/test_context_budget.py", "tests/test_llm_backpressure.py"],
+    "react": ["tests/test_prompt_contracts.py", "tests/test_context_budget.py",
+              "tests/test_llm_backpressure.py", "tests/test_skills.py"],
     "rag_wiki": ["tests/test_rag_policy_evidence.py", "tests/test_qdrant_backend.py", "tests/test_workflow_wiki.py", "tests/test_wiki_runtime.py", "tests/test_hybrid_rag.py"],
     "mcp": ["tests/test_mcp_requirements.py"],
     "memory": ["tests/test_memory_requirements.py", "tests/test_memory_quality.py"],
     "multi_agent": ["tests/test_multi_agent_requirements.py", "tests/test_return_workflow.py", "tests/test_fulfillment_agent.py", "tests/test_agent_quality.py"],
-    "isolation_evaluation": ["tests/test_comprehensive_review.py", "tests/test_concurrency.py", "tests/test_evaluation_upgrade.py"],
+    "isolation_evaluation": ["tests/test_comprehensive_review.py", "tests/test_concurrency.py", "tests/test_chat_progress.py",
+                             "tests/test_evaluation.py", "tests/test_evaluation_upgrade.py"],
     "frontend": ["tests/test_frontend.py", "tests/test_quality_dashboard.py"],
 }
 
@@ -67,7 +69,7 @@ def run_suite(name, paths, directory, timeout):
     shutil.copytree(ROOT / "app/agent/rag/knowledge", directory / "knowledge")
     env["KB_DIR"] = str(directory / "knowledge")
     junit = directory / "junit.xml"
-    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+    command = [sys.executable, "-m", "pytest", "-q", "-m", "not live_model", "-p", "no:cacheprovider",
                "-p", "app.evaluation.offline_guard", "--basetemp", str(directory / "tmp"),
                "--junitxml", str(junit), *paths]
     started, status = time.perf_counter(), "completed"

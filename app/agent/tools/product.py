@@ -1,11 +1,11 @@
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.database import get_product_repository
+from app.database import get_product_repository, postgres
 from app.agent.tools.order_store import get_order_store
 
 
 def query_product(keyword: str) -> dict:
-    """根据商品名称关键词或商品 ID 查询 SQLite 商品库。"""
+    """根据商品名称关键词或商品 ID 查询商品库。"""
     try:
         results = get_order_store().available_products(get_product_repository().search(keyword))
     except (SQLAlchemyError, OSError):
@@ -18,7 +18,7 @@ def query_product(keyword: str) -> dict:
         "success": True,
         "count": len(results),
         "products": results,
-        "source": "sqlite",
+        "source": postgres.database_source(),
     }
 
 
@@ -38,4 +38,4 @@ def search_products(
         products = get_order_store().available_products(products)
     except (SQLAlchemyError, OSError):
         return {"success": False, "error_code": "UNAVAILABLE", "error": "商品数据库暂时不可用"}
-    return {"success": True, "products": products, "count": len(products), "source": "sqlite"}
+    return {"success": True, "products": products, "count": len(products), "source": postgres.database_source()}

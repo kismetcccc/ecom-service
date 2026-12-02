@@ -12,6 +12,7 @@ import sqlite3
 import time
 from app.identifiers import valid_identifier
 from app.security_keys import load_or_create_key
+from app.database import postgres
 
 
 class AuthError(ValueError):
@@ -34,9 +35,12 @@ class AuthService:
             secret_key.encode("utf-8") if secret_key
             else self._load_or_create_secret()
         )
-        self._initialize()
+        if not postgres.enabled():
+            self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self):
+        if postgres.enabled():
+            return postgres.connect()
         connection = sqlite3.connect(self.database_path, timeout=30)
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=30000")
@@ -95,7 +99,9 @@ class AuthService:
                     "INSERT INTO users VALUES (?, ?, ?, ?)",
                     (user_id, password_hash, salt, int(time.time())),
                 )
-        except sqlite3.IntegrityError as error:
+        except Exception as error:
+            if not isinstance(error, sqlite3.IntegrityError) and not postgres.duplicate(error):
+                raise
             raise AuthError("用户名已存在") from error
         return self.issue_token(user_id)
 
@@ -155,7 +161,7 @@ class AuthService:
         payload = json.loads(self._b64decode(token.split(".", 1)[0]))
         with self._connect() as connection:
             connection.execute("DELETE FROM revoked_tokens WHERE expires_at<=?", (int(time.time()),))
-            connection.execute("INSERT OR IGNORE INTO revoked_tokens VALUES (?, ?)",
+            connection.execute("INSERT INTO revoked_tokens VALUES (?, ?) ON CONFLICT DO NOTHING",
                                (hashlib.sha256(token.encode()).hexdigest(), payload["exp"]))
 
     @staticmethod

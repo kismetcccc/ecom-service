@@ -9,6 +9,7 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.config.settings import settings
+from app.multi_agent.order_read import OrderRead, parse_order_read, run_order_read
 from app.multi_agent.planner import TaskPlan
 from app.multi_agent.router import RouteDecision, resume_return_request
 from app.multi_agent.shipping_policy import is_standard_shipping_question, read_shipping_policy
@@ -20,6 +21,7 @@ class MultiAgentState(TypedDict, total=False):
     previous_message_ids: set[int]
     review_enabled: bool
     decision: RouteDecision
+    order_request: OrderRead
     plan: TaskPlan
     result: CustomerServiceResponse
 
@@ -27,9 +29,15 @@ class MultiAgentState(TypedDict, total=False):
 def build_multi_agent_graph(owner):
     """每个会话独立编译，节点调用该会话现有组件，不增加模型调用。"""
     def route(state: MultiAgentState):
+        if settings.multi_agent_rules_enabled:
+            request = parse_order_read(state["user_input"], owner.raw_messages)
+            if request is not None:
+                return {"order_request": request}
         return {"decision": owner.router.decide(state["user_input"], owner.raw_messages)}
 
     def choose_route(state: MultiAgentState):
+        if "order_request" in state:
+            return "order_read"
         decision = state["decision"]
         if decision.agent is None:
             return "clarify"
@@ -46,6 +54,11 @@ def build_multi_agent_graph(owner):
 
     def clarify(state: MultiAgentState):
         return {"result": owner._clarify_route(state["decision"])}
+
+    def order_read(state: MultiAgentState):
+        result, traces = run_order_read(state["order_request"], owner.agents)
+        owner.raw_messages.extend(traces)
+        return {"result": result}
 
     def greeting(state: MultiAgentState):
         return {"result": CustomerServiceResponse(
@@ -82,17 +95,18 @@ def build_multi_agent_graph(owner):
     graph = StateGraph(MultiAgentState)
     for name, node in (
         ("router", route), ("clarify", clarify), ("greeting", greeting),
-        ("return_workflow", return_workflow), ("shipping_policy", shipping_policy),
+        ("return_workflow", return_workflow), ("order_read", order_read), ("shipping_policy", shipping_policy),
         ("planner", planner),
         ("specialists", specialists), ("review", review),
     ):
         graph.add_node(name, node)
     graph.add_edge(START, "router")
     graph.add_conditional_edges("router", choose_route, {
-        name: name for name in ("clarify", "greeting", "return_workflow", "shipping_policy", "planner")
+        name: name for name in ("clarify", "greeting", "return_workflow", "order_read", "shipping_policy", "planner")
     })
     graph.add_conditional_edges("shipping_policy", lambda state: END if "result" in state else "planner",
                                 {END: END, "planner": "planner"})
+    graph.add_edge("order_read", END)
     graph.add_conditional_edges("planner", lambda state: "review" if "result" in state else "specialists",
                                 {"review": "review", "specialists": "specialists"})
     for name in ("clarify", "greeting", "return_workflow", "specialists"):

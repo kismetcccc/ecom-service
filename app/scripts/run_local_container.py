@@ -7,16 +7,28 @@ from urllib.request import urlopen
 
 
 def health():
-    from app.mcp_client import MCPClient
     with urlopen("http://127.0.0.1:8000/health/ready", timeout=3) as response:
         if response.status != 200:
             raise RuntimeError("API not ready")
-    client = MCPClient("http://127.0.0.1:9123/mcp")
+    from app.config.settings import settings
+    mcp_health(settings.mcp_server_url)
+
+
+def mcp_health(url):
+    from app.mcp_client import MCPClient
+    client = MCPClient(url)
     try:
         if not client.connect():
             raise RuntimeError("MCP tools unavailable")
     finally:
         client.close()
+
+
+def local_mcp_health():
+    with urlopen("http://127.0.0.1:9123/health/ready", timeout=3) as response:
+        if response.status != 200:
+            raise RuntimeError("MCP not ready")
+    mcp_health("http://127.0.0.1:9123/mcp")
 
 
 def main():
@@ -32,18 +44,15 @@ def main():
     try:
         children.append(subprocess.Popen([sys.executable, "mcp_server/server.py"]))
         # Wait for the actual MCP handshake, not just a listening TCP socket.
-        from app.mcp_client import MCPClient
-        for _ in range(20):
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
             if stopping or children[0].poll() is not None:
                 return 1
-            client = MCPClient("http://127.0.0.1:9123/mcp")
             try:
-                if client.connect():
-                    break
+                local_mcp_health()
+                break
             except Exception:
                 time.sleep(1)
-            finally:
-                client.close()
         else:
             raise RuntimeError("MCP startup timed out")
         children.append(subprocess.Popen([
@@ -70,5 +79,7 @@ def main():
 if __name__ == "__main__":
     if "--health" in sys.argv:
         health()
+    elif "--mcp-health" in sys.argv:
+        local_mcp_health()
     else:
         raise SystemExit(main())

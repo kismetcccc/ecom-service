@@ -48,9 +48,7 @@ class Sandbox:
         return str(self.tmp_root / f"{name}.json")
 
     def _build_agent(self, session_path: str):
-        """在隔离配置下构建被测 Agent。"""
-        # 关闭记忆读写与 MCP，保证可复现（agent.__init__ 直接读全局 settings）
-
+        """使用 run() 为本次用例设置的配置构建 Agent。"""
         if self.mode == "multi":
             from app.multi_agent.orchestrator import MultiAgentOrchestrator
             return MultiAgentOrchestrator(session_path=session_path)
@@ -69,6 +67,7 @@ class Sandbox:
         overrides = {"memory_enabled": False, "mcp_enabled": False,
                      "memory_dir": str(run_dir / "memory"),
                      "memory_consent_db_path": str(run_dir / "consent.db"),
+                     "database_url": "sqlite:///" + (run_dir / "products.db").as_posix(),
                      "order_database_path": str(run_dir / "orders.db")}
         previous = {key: getattr(settings, key) for key in overrides}
 

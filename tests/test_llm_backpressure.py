@@ -7,9 +7,20 @@ import httpx
 import pytest
 from openai import OpenAI, RateLimitError
 
-from app.config.llm_transport import GuardedModelClient, ModelGate
+from app.config.llm_transport import GuardedModelClient, ModelGate, PostgresModelGate
 from app.config.settings import settings
 from app.multi_agent.orchestrator import MultiAgentOrchestrator
+
+
+def test_new_clients_share_gate_for_current_storage_backend(monkeypatch):
+    monkeypatch.setattr(settings, "database_url", "postgresql://unused.invalid/test")
+    with GuardedModelClient() as service:
+        assert isinstance(service.gate, PostgresModelGate)
+        monkeypatch.setattr(settings, "database_url", "sqlite:///:memory:")
+        with GuardedModelClient() as first, GuardedModelClient() as second:
+            assert isinstance(first.gate, ModelGate)
+            assert first.gate is second.gate
+            assert first.gate is not service.gate
 
 
 def test_gate_bounds_concurrency_and_frequency(monkeypatch):

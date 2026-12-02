@@ -1,14 +1,17 @@
-"""聊天模型的进程级背压；不记录密钥、提示词或上游响应正文。"""
+"""聊天模型的并发与速率控制。"""
 
 import logging
 import json
 import threading
 import time
 from collections import deque
+from uuid import uuid4
 
 import httpx
 
 from app.config.settings import settings
+from app.chat_progress import record_model_send
+from app.database import postgres
 from app.server.middleware import request_id_var
 
 logger = logging.getLogger(__name__)
@@ -45,7 +48,63 @@ class ModelGate:
                                       + settings.llm_rate_limit_cooldown_seconds)
 
 
-model_gate = ModelGate()
+class PostgresModelGate:
+    """Reserve provider capacity in short transactions shared by containers."""
+
+    def __init__(self):
+        self.call = threading.local()
+
+    def enter(self):
+        token = uuid4().hex
+        try:
+            with postgres.connect() as connection:
+                postgres.lock(connection, "model:quota")
+                connection.execute(
+                    "DELETE FROM model_calls WHERE started_at <= CURRENT_TIMESTAMP - interval '1 minute' "
+                    "AND (NOT active OR lease_until <= CURRENT_TIMESTAMP)"
+                )
+                cooling = connection.execute(
+                    "SELECT 1 FROM model_cooldown WHERE until > CURRENT_TIMESTAMP"
+                ).fetchone()
+                active, starts = connection.execute(
+                    "SELECT COUNT(*) FILTER (WHERE active AND lease_until > CURRENT_TIMESTAMP), "
+                    "COUNT(*) FILTER (WHERE started_at > CURRENT_TIMESTAMP - interval '1 minute') FROM model_calls"
+                ).fetchone()
+                if cooling or active >= settings.llm_max_inflight or starts >= settings.llm_requests_per_minute:
+                    return False
+                connection.execute(
+                    "INSERT INTO model_calls (call_id, lease_until) "
+                    "VALUES (?, CURRENT_TIMESTAMP + ? * interval '1 second')",
+                    (token, max(120, settings.llm_timeout_seconds * 3)),
+                )
+        except Exception:
+            logger.warning("shared model quota unavailable")
+            return False
+        self.call.token = token
+        return True
+
+    def leave(self):
+        try:
+            with postgres.connect() as connection:
+                connection.execute("UPDATE model_calls SET active=false WHERE call_id=?", (self.call.token,))
+        except Exception:
+            logger.warning("shared model slot will expire")
+
+    def cool_down(self):
+        try:
+            with postgres.connect() as connection:
+                postgres.lock(connection, "model:quota")
+                connection.execute(
+                    "INSERT INTO model_cooldown VALUES (true, CURRENT_TIMESTAMP + ? * interval '1 second') "
+                    "ON CONFLICT (singleton) DO UPDATE SET until=GREATEST(model_cooldown.until, excluded.until)",
+                    (settings.llm_rate_limit_cooldown_seconds,),
+                )
+        except Exception:
+            logger.warning("shared model cooldown update failed")
+
+
+_local_model_gate = ModelGate()
+_postgres_model_gate = PostgresModelGate()
 
 
 class GuardedModelClient(httpx.Client):
@@ -53,7 +112,9 @@ class GuardedModelClient(httpx.Client):
 
     def __init__(self, *args, gate=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.gate = gate if gate is not None else model_gate
+        if gate is None:
+            gate = _postgres_model_gate if postgres.enabled() else _local_model_gate
+        self.gate = gate
 
     def send(self, request, **kwargs):
         # Central policy also covers SDK parse calls and every specialist/reviewer.
@@ -88,6 +149,7 @@ class GuardedModelClient(httpx.Client):
         started = time.monotonic()
         status = "error"
         try:
+            record_model_send()
             response = super().send(request, **kwargs)
             status = response.status_code
             # 非流式聊天需读完正文才释放并发名额，不能只保护响应头阶段。

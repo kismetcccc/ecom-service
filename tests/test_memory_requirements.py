@@ -289,6 +289,95 @@ def test_mr13_schema_validation_retries_without_polluting_memory():
         )
 
 
+def test_stm_retries_share_one_budget_and_respect_sdk_timeout(monkeypatch):
+    from app.agent.memory import extraction
+    from app.config.settings import settings
+
+    now = 100.0
+    clock = lambda: now
+    monkeypatch.setattr(extraction, "time", SimpleNamespace(monotonic=clock, perf_counter=clock))
+    monkeypatch.setattr(settings, "stm_extraction_budget_seconds", 6)
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 4)
+    calls = []
+
+    def create(**options):
+        nonlocal now
+        calls.append(options)
+        now += 3.5 if len(calls) == 1 else 1
+        raw = "bad json" if len(calls) == 1 else '{"facts":[]}'
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    telemetry = {}
+    assert extract_short_term_facts(client, "fixture", [{"role": "user", "content": "我喜欢黑色"}],
+                                    [], telemetry) == []
+    assert [call["timeout"] for call in calls] == [4, 2.5]
+    assert telemetry["attempts"] == 2
+    assert calls[0]["messages"][1] == calls[1]["messages"][1]
+    assert "JSON Schema" in calls[1]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("late_json", [
+    "bad json", '{"facts":[{"content":"迟到的事实","category":"preference","source":"user","confidence":1}]}',
+])
+def test_expired_stm_budget_preserves_existing_memory_and_completed_turn(monkeypatch, tmp_path, late_json):
+    from app.agent.memory import extraction
+    from app.agent.storage import load_session
+    from app.config.settings import settings
+
+    now = 100.0
+    clock = lambda: now
+    monkeypatch.setattr(extraction, "time", SimpleNamespace(monotonic=clock, perf_counter=clock))
+    monkeypatch.setattr(settings, "stm_extraction_budget_seconds", 6)
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 20)
+    monkeypatch.setattr(settings, "mcp_enabled", False)
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_require_consent", True)
+    monkeypatch.setattr(settings, "database_url", "sqlite:///:memory:")
+    monkeypatch.setattr(settings, "memory_dir", str(tmp_path / "memory"))
+    monkeypatch.setattr(settings, "memory_consent_db_path", str(tmp_path / "consent.db"))
+    timeouts = []
+
+    def slow(**options):
+        nonlocal now
+        timeouts.append(options["timeout"])
+        now += 6.1
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=late_json))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=slow)))
+    monkeypatch.setattr("app.agent.chat.create_openai_client", lambda: client)
+    agent = EcomAgent(session_path=str(tmp_path / "chat.json"), user_id="budget-test")
+    accepted = CustomerServiceResponse(intent=IntentType.PRODUCT_CONSULT, confidence=1, reply="已收到您的偏好。")
+    monkeypatch.setattr(agent, "_execute_mode_turn", lambda question: accepted)
+    agent.memory_manager.stm = ShortTermMemory.from_dict({"facts": ["已有事实"]})
+    previous = agent.memory_manager.stm_to_dict()
+    assert agent.chat("我喜欢黑色") is accepted
+    assert timeouts == [6]
+    assert agent.memory_manager.last_short_term_stats["error_type"] == "TimeoutError"
+    saved = load_session(agent.session_path)
+    assert saved["short_term_memory"] == previous
+    assert saved["messages"][0] == {"role": "user", "content": "我喜欢黑色"}
+    assert CustomerServiceResponse.model_validate_json(saved["messages"][-1]["content"]) == accepted
+
+
+def test_background_ltm_keeps_its_existing_sdk_timeout(monkeypatch):
+    from app.agent.memory import extraction
+
+    now = 100.0
+    clock = lambda: now
+    monkeypatch.setattr(extraction, "time", SimpleNamespace(monotonic=clock, perf_counter=clock))
+    def after_budget(**options):
+        nonlocal now
+        assert "timeout" not in options
+        now += 15
+        raw = '{"facts":[],"interaction_summary":"已记录"}'
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=after_budget)))
+    assert extract_long_term_facts(client, "fixture", [{"role": "user", "content": "你好"}],
+                                   None, []) == ([], "已记录")
+
+
 def test_mr06_short_term_schema_and_legacy_migration():
     memory = ShortTermMemory.from_dict({"facts": ["用户鞋码是 42"]})
     fact = memory.facts[0]

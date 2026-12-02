@@ -1,0 +1,17 @@
+# Uses the disposable benchmark project and its private database and volumes.
+x-provider: &provider
+  environment:
+    MEMORY_ENABLED: "true"
+    MEMORY_REQUIRE_CONSENT: "true"
+    RAG_BACKEND: qdrant
+    RAG_FALLBACK_BACKEND: ""
+    KNOWLEDGE_MODE: rag
+    RAG_RERANK_ENABLED: "false"
+    MULTI_AGENT_REVIEW_MODE: enforce
+
+services:
+  app: *provider
+  mcp: *provider
+  worker: *provider
+  model-probe:
+    profiles: ["offline"]

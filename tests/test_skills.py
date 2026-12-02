@@ -9,9 +9,11 @@
 6. SKILL.md body 延迟加载 — 初始化后 body 未读取
 7. Agent 端到端 — skill catalog 注入 prompt，Agent 能调用 load_skill
 
-用法：python3 tests/test_skills.py
+离线运行：python -m pytest tests/test_skills.py
+在线运行：python -m pytest tests/test_skills.py -m live_model
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -20,13 +22,6 @@ sys.path.insert(0, str(ROOT))
 
 from app.agent.skills import SkillManager  # noqa: E402
 from app.agent.tools.skill_tool import load_skill, set_skill_manager  # noqa: E402
-
-TEST_SESSION = str(ROOT / "app" / "sessions" / "test_skills_session.json")
-
-
-def _clean():
-    Path(TEST_SESSION).unlink(missing_ok=True)
-
 
 def _ok(msg: str):
     print(f"  ✅ {msg}")
@@ -91,11 +86,13 @@ def test_load_skill_success():
     else:
         _fail(f"加载失败: {result}")
 
-    instructions = result.get("instructions", "")
-    if "退货" in instructions and "query_order" in instructions:
-        _ok(f"指令内容完整（{len(instructions)} 字符）")
-    else:
-        _fail("指令内容不完整")
+    assert result["skill_name"] == "process-return"
+    required_tools = {"query_order", "list_user_orders", "search_knowledge", "get_return_eligibility"}
+    assert required_tools.issubset(result["required_tools"])
+    instructions = result["instructions"]
+    assert "get_return_eligibility" in instructions
+    assert "页面确认" in instructions
+    assert "查询申请结果" in instructions
 
     result2 = load_skill("track-order")
     if result2.get("success") and "物流" in result2.get("instructions", ""):
@@ -174,64 +171,41 @@ def test_lazy_loading():
 
 
 # ---------- 测试 7：Agent 集成 ----------
-def test_agent_integration():
-    print("\n[7/7] Agent 集成测试（E2E，需要 API 调用）")
-    _clean()
-    from app.agent.chat import EcomAgent
+def test_agent_integration(tmp_path, monkeypatch, script_agent):
+    from app.config.settings import settings
+    from app.evaluation.dataset import EvalCase
+    from app.evaluation.sandbox import Sandbox
 
-    try:
-        agent = EcomAgent(session_path=TEST_SESSION)
+    monkeypatch.setattr(settings, "skills_enabled", True)
+    script_agent("请在页面核对退款信息。", "return_request",
+                 tool="load_skill", arguments={"skill_name": "process-return"})
+    sandbox = Sandbox(tmp_root=str(tmp_path))
+    build_agent = sandbox._build_agent
 
-        if hasattr(agent, "skill_manager") and agent.skill_manager.enabled:
-            _ok("Agent 初始化了 SkillManager")
-        else:
-            _fail("Agent 未初始化 SkillManager")
+    def build_with_skill_tool(session_path):
+        agent = build_agent(session_path)
+        system_prompt = agent._build_messages()[0]["content"]
+        assert "可用技能" in system_prompt and "process-return" in system_prompt
+        execute = agent.tool_manager.execute_tool
 
-        messages = agent._build_messages()
-        system_content = messages[0]["content"]
-        if "可用技能" in system_content and "process-return" in system_content:
-            _ok("skill catalog 已注入 system prompt")
-        else:
-            _fail("skill catalog 未注入 system prompt")
+        def skill_only(name, arguments):
+            if name == "load_skill":
+                return execute(name, arguments)
+            return json.dumps({"success": False, "error_code": "FIXTURE_MISS"})
 
-        resp = agent.chat("我买的鞋子尺码不对，想退掉，订单号是 ORD-20240115-001")
-        _ok(f"Agent 回复: {resp.reply[:80]}...")
+        sandbox.tool_executor = skill_only
+        return agent
 
-        skill_loaded = any(
-            tc.get("function", {}).get("name") == "load_skill"
-            for msg in agent.raw_messages
-            if msg.get("role") == "assistant"
-            for tc in msg.get("tool_calls", [])
-        )
-        if skill_loaded:
-            _ok("Agent 主动调用了 load_skill 工具")
-        else:
-            print("  ⚠️  Agent 未调用 load_skill（可能因模型决策差异，非致命）")
-
-    finally:
-        _clean()
-
-
-def main():
-    print("=" * 60)
-    print("  第 8 期 Skill 可复用能力模块 · 端到端测试")
-    print("=" * 60)
-
-    try:
-        test_skill_discovery()
-        test_catalog_generation()
-        test_load_skill_success()
-        test_load_skill_unknown()
-        test_skills_disabled()
-        test_lazy_loading()
-        test_agent_integration()
-    finally:
-        _clean()
-
-    print("\n" + "=" * 60)
-    print("  全部测试通过")
-    print("=" * 60)
+    monkeypatch.setattr(sandbox, "_build_agent", build_with_skill_tool)
+    trace = sandbox.run(EvalCase(
+        "return_skill", "退货技能", ["我想退鞋。请先加载 process-return 技能，告诉我下一步怎么做。"],
+    ))
+    assert trace.error is None, trace.error
+    assert trace.final_response and trace.final_response.reply.strip()
+    loads = [json.loads(obs.result) for obs in trace.tool_observations if obs.name == "load_skill"]
+    assert any(row["success"] and row["skill_name"] == "process-return" for row in loads)
 
 
 if __name__ == "__main__":
-    main()
+    import pytest
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

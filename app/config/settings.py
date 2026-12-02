@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     llm_max_inflight: int = Field(default=1, ge=1)
     llm_requests_per_minute: int = Field(default=20, ge=1)
     llm_timeout_seconds: float = Field(default=20.0, gt=0)
+    response_metadata_timeout_seconds: float = Field(default=6.0, gt=0)
     # 当前 Qwen3.8 开源模型不能关闭思考；客服链路限制每次调用的思考开销。
     llm_required_thinking_budget: int = Field(default=128, ge=1, le=8192)
     llm_rate_limit_cooldown_seconds: float = Field(default=60.0, gt=0)
@@ -75,6 +76,7 @@ class Settings(BaseSettings):
     rag_rrf_k: int = Field(default=60, ge=1, le=1000)
     rag_min_rrf_score: float = Field(default=0.0, ge=0, le=1)
     rag_rerank_enabled: bool = True
+    rag_rerank_preload: bool = False
     rag_rerank_model: str = "BAAI/bge-reranker-base"
     rag_rerank_device: str = "cpu"
     rag_rerank_top_n: int = Field(default=20, ge=5, le=200)
@@ -136,6 +138,8 @@ class Settings(BaseSettings):
     memory_retrieval_top_k: int = 5
     # MR-15：可单独指定更轻量的记忆提取模型；留空时复用主模型。
     memory_extraction_model: str = ""
+    # 前台短期记忆提取的总时间预算，所有格式重试共同使用。
+    stm_extraction_budget_seconds: float = Field(default=6.0, gt=0, allow_inf_nan=False)
 
     # Skill 配置（第8期）
     skills_enabled: bool = True

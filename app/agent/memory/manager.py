@@ -17,12 +17,15 @@ from typing import Optional
 from dataclasses import asdict
 
 from openai import OpenAI
+from app.chat_progress import publish_stage
 
 from app.agent.memory.long_term import LongTermMemory
 from app.agent.memory.extraction import MemoryExtractionError
 from app.agent.memory.short_term import ShortTermMemory
 from app.agent.memory.privacy import MemoryConsentStore
 from app.agent.memory.observability import memory_observability
+from app.database import postgres
+from app.database.checkpoints import Checkpoint
 
 
 # MR-03：长期记忆提取在线程池中执行；检查点先落盘，进程异常时可在下次启动重放。
@@ -154,7 +157,7 @@ class MemoryManager:
             return True, "memory_keyword"
         return False, "no_memory_signal"
 
-    def update_short_term(self, recent_messages: list[dict]) -> dict:
+    def update_short_term(self, recent_messages: list[dict], *, verified_order_read: bool = False) -> dict:
         """MR-15：按需更新短期记忆；失败只记录状态，不阻断正式回复。"""
         started = time.perf_counter()
         if not self.memory_enabled:
@@ -164,7 +167,10 @@ class MemoryManager:
             }
             self._observe("short_term_extract_skipped", reason="disabled")
             return self.last_short_term_stats
-        should_extract, reason = self.should_extract_short_term(recent_messages)
+        if verified_order_read:
+            should_extract, reason = False, "deterministic_order_read"
+        else:
+            should_extract, reason = self.should_extract_short_term(recent_messages)
         if not should_extract:
             self.last_short_term_stats = {
                 "triggered": False, "reason": reason, "latency_ms": 0.0,
@@ -176,6 +182,7 @@ class MemoryManager:
         before_count = len(self.stm.facts)
         telemetry: dict = {}
         try:
+            publish_stage("memory")
             self.stm.update(
                 self.client, self.model, recent_messages, telemetry
             )
@@ -234,6 +241,19 @@ class MemoryManager:
         )
         return sections
 
+    def refresh_long_term(self) -> None:
+        """Refresh a cached Agent after durable worker or consent updates."""
+        if not self.memory_enabled:
+            return
+        generation = self.ltm.store.generation(self.user_id)
+        if generation != self.ltm.generation:
+            self.ltm._apply_payload({})
+            self.ltm.generation = generation
+            self.ltm.storage_version = 0
+        self.long_term_consent = not self.require_consent or self.consent_store.is_granted(self.user_id)
+        if self.long_term_consent:
+            self.ltm.load()
+
     def consolidate_to_long_term(
         self, messages: list[dict], summary: Optional[str],
     ) -> None:
@@ -265,7 +285,7 @@ class MemoryManager:
         messages: list[dict],
         summary: Optional[str],
         source_session: str,
-    ) -> Path | None:
+    ) -> Path | Checkpoint | None:
         """MR-03：先原子落盘待处理任务，主会话保存成功后再异步提交。"""
         if (
             not self.memory_enabled
@@ -291,6 +311,10 @@ class MemoryManager:
             "summary": summary,
         }
 
+        if postgres.enabled():
+            if self.ltm.has_processed_checkpoint(checkpoint_id):
+                return None
+            return Checkpoint(checkpoint_id, self.user_id, self.ltm.generation, self.ltm.cipher.encrypt_json(payload))
         self._checkpoint_dir.mkdir(parents=True, exist_ok=True)
         path = self._checkpoint_dir / f"{checkpoint_id}.json"
         if path.exists() or self.ltm.has_processed_checkpoint(checkpoint_id):
@@ -301,9 +325,9 @@ class MemoryManager:
         os.replace(tmp_path, path)
         return path
 
-    def commit_long_term_checkpoint(self, path: Path | None) -> None:
+    def commit_long_term_checkpoint(self, path: Path | Checkpoint | None) -> None:
         """MR-03：会话已提交后异步提取；提交失败时保留磁盘任务供重启恢复。"""
-        if path is None:
+        if not isinstance(path, Path):
             return
         try:
             future = _CHECKPOINT_EXECUTOR.submit(
@@ -315,9 +339,9 @@ class MemoryManager:
         future.add_done_callback(self._checkpoint_futures.discard)
 
     @staticmethod
-    def discard_staged_checkpoint(path: Path | None) -> None:
+    def discard_staged_checkpoint(path: Path | Checkpoint | None) -> None:
         """MR-03：主会话提交失败时撤销尚未生效的检查点。"""
-        if path is not None:
+        if isinstance(path, Path):
             path.unlink(missing_ok=True)
 
     def flush_checkpoints(self) -> None:
@@ -340,7 +364,7 @@ class MemoryManager:
             self.commit_long_term_checkpoint(path)
 
     def _pending_checkpoint_paths(self) -> list[Path]:
-        if not self._checkpoint_dir.exists():
+        if postgres.enabled() or not self._checkpoint_dir.exists():
             return []
         return sorted(self._checkpoint_dir.glob("*.json"))
 

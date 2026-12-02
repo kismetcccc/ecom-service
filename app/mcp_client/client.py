@@ -10,7 +10,10 @@ import json
 import threading
 
 from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
+try:
+    from mcp.client.streamable_http import streamable_http_client
+except ImportError:  # MCP SDK 1.x
+    from mcp.client.streamable_http import streamablehttp_client as streamable_http_client
 
 from app.mcp_client.converter import mcp_tools_to_openai
 from app.config.settings import settings

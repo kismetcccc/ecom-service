@@ -13,6 +13,8 @@ from openai import APIConnectionError, RateLimitError
 from app.server.middleware import request_id_var
 
 from app.console import safe_print
+from app.chat_progress import measure_turn, publish_stage
+from app.database.checkpoints import Checkpoint
 
 
 @dataclass
@@ -54,26 +56,43 @@ class MemorySessionService:
 
     def execute_turn(self, user_input: str):
         """执行模式特有主逻辑，并以完全一致的事务完成 Memory 后处理。"""
+        with measure_turn():
+            return self._execute_turn(user_input)
+
+    def _execute_turn(self, user_input: str):
         snapshot = self.snapshot()
         self.owner.summary_versions = snapshot.summary_versions
         self.owner.summary_audit = snapshot.summary_audit
         staged_checkpoint = None
         try:
             self.owner.raw_messages.append({"role": "user", "content": user_input})
+            publish_stage("business")
             result = self.owner._execute_mode_turn(user_input)
-            self.owner.memory_manager.update_short_term(
-                self.owner.raw_messages[-6:]
-            )
+            review = getattr(result, "quality_review", None)
+            verified_read = getattr(review, "reason_code", "") == "DETERMINISTIC_ORDER_READ"
+            recent = self.owner.raw_messages[-6:]
+            if verified_read:
+                self.owner.memory_manager.update_short_term(recent, verified_order_read=True)
+            else:
+                self.owner.memory_manager.update_short_term(recent)
             self.owner.raw_messages.append({
                 "role": "assistant",
                 "content": result.model_dump_json(),
             })
-            if len(self.owner.raw_messages) > self.owner.history_threshold:
+            # Even a conversation consisting only of simple lookups must compact.
+            threshold = self.owner.history_threshold
+            if verified_read:
+                threshold += min(threshold, 32)
+            if len(self.owner.raw_messages) > threshold:
                 try:
+                    publish_stage("summary")
                     logging.getLogger(__name__).info(
                         "memory_auto_summary_started request_id=%s", request_id_var.get(),
                     )
-                    self.compress_history()
+                    # The order resolver needs the prior user message as well as
+                    # its tool exchange, including after a save and reload.
+                    turn_size = len(self.owner.raw_messages) - len(snapshot.messages) if verified_read else 0
+                    self.compress_history(min_recent=turn_size)
                 except (APIConnectionError, RateLimitError) as exc:
                     # Automatic housekeeping must not discard a completed reply.
                     # Keep full history; pre-request context limits remain enforced.
@@ -81,12 +100,16 @@ class MemorySessionService:
                         "memory_auto_summary_deferred request_id=%s type=%s",
                         request_id_var.get(), type(exc).__name__,
                     )
+            publish_stage("save")
             staged_checkpoint = self.owner.memory_manager.stage_long_term_checkpoint(
                 self.owner.raw_messages,
                 self.owner.summary,
                 self.owner.session_path,
             )
-            self.save()
+            if isinstance(staged_checkpoint, Checkpoint):
+                self.save(checkpoint=staged_checkpoint)
+            else:
+                self.save()
             self.owner.memory_manager.commit_long_term_checkpoint(staged_checkpoint)
             return result
         except Exception:
@@ -99,7 +122,8 @@ class MemorySessionService:
             self.owner.memory_manager.discard_staged_checkpoint(staged_checkpoint)
             raise
 
-    def save(self) -> None:
+    def save(self, *, checkpoint: Checkpoint | None = None) -> None:
+        checkpoint_options = {"checkpoint": checkpoint} if checkpoint else {}
         self.owner._memory_save_session()(
             self.owner.session_path,
             self.owner.raw_messages,
@@ -107,6 +131,7 @@ class MemorySessionService:
             short_term_memory=self.owner.memory_manager.stm_to_dict(),
             summary_versions=self.owner.summary_versions,
             summary_audit=self.owner.summary_audit,
+            **checkpoint_options,
         )
 
     def reset(self) -> None:
@@ -132,10 +157,10 @@ class MemorySessionService:
             self.owner.save()
         return result
 
-    def compress_history(self) -> None:
+    def compress_history(self, *, min_recent: int = 0) -> None:
         old_messages, recent = self.owner.context_budget.split_history(
             self.owner.raw_messages,
-            keep_recent_messages=self.owner.history_keep_recent,
+            keep_recent_messages=max(min_recent, self.owner.history_keep_recent),
         )
         if old_messages:
             self.summarize_history(old_messages, recent)
