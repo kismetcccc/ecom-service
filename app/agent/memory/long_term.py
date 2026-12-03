@@ -389,11 +389,12 @@ class LongTermMemory:
                 if entry.get("audit_id") not in known_audits:
                     edits.append(entry)
                 elif checkpoint_created_at is not None:
-                    stamp = _parse_time(entry.get("timestamp"))
+                    timestamp = entry.get("timestamp", "")
+                    stamp = _parse_time(timestamp)
                     # Old audit entries have only second precision.
                     if stamp is None:
                         continue
-                    cutoff = checkpoint_created_at if stamp.microsecond else checkpoint_created_at.replace(microsecond=0)
+                    cutoff = checkpoint_created_at if "." in timestamp else checkpoint_created_at.replace(microsecond=0)
                     if stamp >= cutoff:
                         edits.append(entry)
             protected = [record for entry in edits for record in (entry.get("before"), entry.get("after"))
