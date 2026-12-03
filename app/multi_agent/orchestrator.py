@@ -351,7 +351,7 @@ class MultiAgentOrchestrator(MemorySessionClientMixin):
         if "greeting" in intents:
             return IntentType.GREETING
         if "policy" in intents:
-            return IntentType.AFTER_SALE
+            return IntentType.POLICY_CONSULT
         return IntentType.OTHER
 
     @classmethod

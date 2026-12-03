@@ -69,6 +69,39 @@ def test_handoff_is_tool_bound_and_removes_private_fields():
         collect_evidence(trace()[:1])
 
 
+def test_wiki_review_uses_original_policy_text_and_publication_status():
+    chunk = {"chunk_id": "配送说明#03-00", "text": "单笔订单满 99 元包邮，不满则收取 8 元基础运费。",
+             "status": "demo", "section": "三、运费规则"}
+    messages = trace("search_knowledge", {
+        "success": True, "provider": "wiki", "results": [chunk],
+        "wiki_pages": [{"summary": "订单满 8 元包邮。"}],
+    })
+    agent, calls = reviewer_with([APPROVE])
+    agent.evaluate("多少元包邮？", response("演示资料显示满 99 元包邮。"), messages)
+    payload = json.loads(calls[0]["messages"][1]["content"])
+    evidence = payload["evidence"][0]["data"]
+    assert evidence["results"] == [chunk]
+    assert evidence["provider"] == "wiki"
+    assert "wiki_pages" not in evidence
+
+
+def test_failed_policy_review_does_not_warn_about_unrelated_applications(monkeypatch):
+    monkeypatch.setattr(settings, "multi_agent_review_max_repairs", 0)
+    agent, _ = reviewer_with([REVISE])
+    messages = trace("search_knowledge", {"success": True, "results": []})
+    result = agent.evaluate("运费规则是什么？", response(), messages)
+    assert result.requires_human and result.quality_review.status == "blocked"
+    assert "规则" in result.reply and "申请" not in result.reply
+
+
+def test_failed_review_after_refund_submission_preserves_duplicate_warning(monkeypatch):
+    monkeypatch.setattr(settings, "multi_agent_review_max_repairs", 0)
+    agent, _ = reviewer_with([REVISE])
+    messages = trace("apply_refund", {"success": True, "application_id": "RF-TEST"})
+    result = agent.evaluate("退款提交了吗？", response(), messages)
+    assert result.requires_human and "勿重复提交" in result.reply
+
+
 def test_approved_answer_keeps_business_metadata():
     agent, calls = reviewer_with([APPROVE])
     result = response("订单已发货")

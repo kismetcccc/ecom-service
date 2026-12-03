@@ -1,0 +1,4 @@
+# Optional live RAG evaluation; install alongside requirements.txt.
+ragas==0.4.3
+langchain-openai==1.7.2
+langchain-community==0.4.1

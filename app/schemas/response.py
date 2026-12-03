@@ -11,6 +11,7 @@ class IntentType(str, Enum):
     DELIVERY_EXCEPTION = "delivery_exception"  # 履约异常交叉诊断
     RETURN_REQUEST = "return_request"  # 退换货
     PRODUCT_CONSULT = "product_consult"  # 商品咨询
+    POLICY_CONSULT = "policy_consult"  # 政策咨询
     COMPLAINT = "complaint"  # 投诉
     AFTER_SALE = "after_sale"  # 售后服务
     PROMOTION = "promotion"  # 优惠活动
@@ -87,14 +88,13 @@ class RefundAction(BaseModel):
     workflow_id: str
 
 
-class CustomerServiceResponse(BaseModel):
-    """客服回复的结构化输出"""
+class ResponseMetadata(BaseModel):
+    """Single-agent classification fields extracted after the reply is ready."""
 
     intent: IntentType = Field(description="识别到的用户意图类型")
     confidence: float = Field(
         description="意图识别的置信度，0.0-1.0", ge=0.0, le=1.0
     )
-    reply: str = Field(description="给用户的回复内容")
     requires_human: bool = Field(
         description="是否需要转接人工客服", default=False
     )
@@ -102,6 +102,12 @@ class CustomerServiceResponse(BaseModel):
         description="需要向用户进一步确认的问题，如果不需要则为 null",
         default=None,
     )
+
+
+class CustomerServiceResponse(ResponseMetadata):
+    """客服回复的结构化输出"""
+
+    reply: str = Field(description="给用户的回复内容")
     sources: list[PolicySource] = Field(default_factory=list)
     knowledge_status: Optional[str] = None
     knowledge_providers: list[Literal["rag", "wiki"]] = Field(default_factory=list)

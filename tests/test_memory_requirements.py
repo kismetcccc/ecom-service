@@ -289,6 +289,95 @@ def test_mr13_schema_validation_retries_without_polluting_memory():
         )
 
 
+def test_stm_retries_share_one_budget_and_respect_sdk_timeout(monkeypatch):
+    from app.agent.memory import extraction
+    from app.config.settings import settings
+
+    now = 100.0
+    clock = lambda: now
+    monkeypatch.setattr(extraction, "time", SimpleNamespace(monotonic=clock, perf_counter=clock))
+    monkeypatch.setattr(settings, "stm_extraction_budget_seconds", 6)
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 4)
+    calls = []
+
+    def create(**options):
+        nonlocal now
+        calls.append(options)
+        now += 3.5 if len(calls) == 1 else 1
+        raw = "bad json" if len(calls) == 1 else '{"facts":[]}'
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    telemetry = {}
+    assert extract_short_term_facts(client, "fixture", [{"role": "user", "content": "我喜欢黑色"}],
+                                    [], telemetry) == []
+    assert [call["timeout"] for call in calls] == [4, 2.5]
+    assert telemetry["attempts"] == 2
+    assert calls[0]["messages"][1] == calls[1]["messages"][1]
+    assert "JSON Schema" in calls[1]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("late_json", [
+    "bad json", '{"facts":[{"content":"迟到的事实","category":"preference","source":"user","confidence":1}]}',
+])
+def test_expired_stm_budget_preserves_existing_memory_and_completed_turn(monkeypatch, tmp_path, late_json):
+    from app.agent.memory import extraction
+    from app.agent.storage import load_session
+    from app.config.settings import settings
+
+    now = 100.0
+    clock = lambda: now
+    monkeypatch.setattr(extraction, "time", SimpleNamespace(monotonic=clock, perf_counter=clock))
+    monkeypatch.setattr(settings, "stm_extraction_budget_seconds", 6)
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 20)
+    monkeypatch.setattr(settings, "mcp_enabled", False)
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_require_consent", True)
+    monkeypatch.setattr(settings, "database_url", "sqlite:///:memory:")
+    monkeypatch.setattr(settings, "memory_dir", str(tmp_path / "memory"))
+    monkeypatch.setattr(settings, "memory_consent_db_path", str(tmp_path / "consent.db"))
+    timeouts = []
+
+    def slow(**options):
+        nonlocal now
+        timeouts.append(options["timeout"])
+        now += 6.1
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=late_json))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=slow)))
+    monkeypatch.setattr("app.agent.chat.create_openai_client", lambda: client)
+    agent = EcomAgent(session_path=str(tmp_path / "chat.json"), user_id="budget-test")
+    accepted = CustomerServiceResponse(intent=IntentType.PRODUCT_CONSULT, confidence=1, reply="已收到您的偏好。")
+    monkeypatch.setattr(agent, "_execute_mode_turn", lambda question: accepted)
+    agent.memory_manager.stm = ShortTermMemory.from_dict({"facts": ["已有事实"]})
+    previous = agent.memory_manager.stm_to_dict()
+    assert agent.chat("我喜欢黑色") is accepted
+    assert timeouts == [6]
+    assert agent.memory_manager.last_short_term_stats["error_type"] == "TimeoutError"
+    saved = load_session(agent.session_path)
+    assert saved["short_term_memory"] == previous
+    assert saved["messages"][0] == {"role": "user", "content": "我喜欢黑色"}
+    assert CustomerServiceResponse.model_validate_json(saved["messages"][-1]["content"]) == accepted
+
+
+def test_background_ltm_keeps_its_existing_sdk_timeout(monkeypatch):
+    from app.agent.memory import extraction
+
+    now = 100.0
+    clock = lambda: now
+    monkeypatch.setattr(extraction, "time", SimpleNamespace(monotonic=clock, perf_counter=clock))
+    def after_budget(**options):
+        nonlocal now
+        assert "timeout" not in options
+        now += 15
+        raw = '{"facts":[],"interaction_summary":"已记录"}'
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=raw))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=after_budget)))
+    assert extract_long_term_facts(client, "fixture", [{"role": "user", "content": "你好"}],
+                                   None, []) == ([], "已记录")
+
+
 def test_mr06_short_term_schema_and_legacy_migration():
     memory = ShortTermMemory.from_dict({"facts": ["用户鞋码是 42"]})
     fact = memory.facts[0]
@@ -650,6 +739,96 @@ def test_mr20_single_and_multi_agent_share_identical_memory_lifecycle():
     multi.reset()
     assert single.raw_messages == multi.raw_messages == []
     assert single.memory_manager.facts == multi.memory_manager.facts == []
+
+
+@pytest.mark.parametrize("action", ["update", "delete"])
+@pytest.mark.parametrize("edit_time", ["queued", "extracting"])
+def test_late_checkpoint_respects_manual_fact_edits(tmp_path, monkeypatch, action, edit_time):
+    # The same transactional merge runs in the web process and the RabbitMQ worker.
+    user = LongTermMemory("memory-review-user", str(tmp_path))
+    worker = LongTermMemory("memory-review-user", str(tmp_path))
+    def fact(content, key):
+        return MemoryFact(content, "preference", datetime.now().astimezone().isoformat(), memory_key=key)
+
+    color = fact("喜欢蓝色", "color")
+    user.add_facts([color])
+    user.save()
+    checkpoint_created_at = datetime.now().astimezone()
+
+    def edit():
+        if action == "update":
+            user.update_fact(color.id, user.user_id, "喜欢绿色")
+        else:
+            user.delete_fact(color.id, user.user_id)
+
+    if edit_time == "queued":
+        edit()
+    worker.load()
+
+    def extract(*args):
+        if edit_time == "extracting":
+            edit()
+        return [fact("喜欢蓝色", "color"), fact("喜欢阅读", "hobby")], "用户喜欢蓝色"
+
+    monkeypatch.setattr("app.agent.memory.long_term.extract_long_term_facts", extract)
+    outcome = worker.extract_and_save(
+        None, "fixture", [{"role": "user", "content": "记忆测试"}], None,
+        checkpoint_id="old-job", checkpoint_created_at=checkpoint_created_at,
+    )
+    user.load()
+    assert outcome["facts_created"] == 1
+    assert {item.content for item in user.active_facts} == (
+        {"喜欢绿色", "喜欢阅读"} if action == "update" else {"喜欢阅读"}
+    )
+    assert user.has_processed_checkpoint("old-job")
+    assert not user.interaction_summaries
+    assert user.memory_audit[-1]["action"] == action
+
+    new_checkpoint_time = datetime.fromisoformat(user.memory_audit[-1]["timestamp"]) + timedelta(microseconds=1)
+    worker.load()
+    monkeypatch.setattr("app.agent.memory.long_term.extract_long_term_facts",
+                        lambda *args: ([fact("喜欢紫色", "color")], "用户确认喜欢紫色"))
+    worker.extract_and_save(
+        None, "fixture", [{"role": "user", "content": "现在喜欢紫色"}], None,
+        checkpoint_id="new-job", checkpoint_created_at=new_checkpoint_time,
+    )
+    user.load()
+    assert {item.content for item in user.active_facts} == {"喜欢紫色", "喜欢阅读"}
+    assert user.interaction_summaries[-1]["summary"] == "用户确认喜欢紫色"
+
+
+def test_editing_one_fact_preserves_other_sessions_deletion(tmp_path):
+    writer = LongTermMemory("user-a", str(tmp_path))
+    cached = LongTermMemory("user-a", str(tmp_path))
+    now = datetime.now().astimezone().isoformat()
+    color = MemoryFact("喜欢红色", "preference", now)
+    hobby = MemoryFact("喜欢游泳", "preference", now)
+    writer.add_facts([color, hobby])
+    writer.save()
+    cached.load()
+    writer.delete_fact(color.id, "user-a")
+    cached.update_fact(hobby.id, "user-a", "喜欢阅读")
+    writer.load()
+    assert [(f.content, f.status) for f in writer.facts] == [("喜欢红色", "deleted"), ("喜欢阅读", "active")]
+
+
+def test_retried_older_checkpoint_cannot_replace_newer_extracted_preference(tmp_path, monkeypatch):
+    created = datetime.now().astimezone()
+    outputs = iter([("紫色", "color"), ("蓝色", "color")])
+
+    def extract(*args):
+        color, key = next(outputs)
+        return [MemoryFact(color, "preference", created.isoformat(), memory_key=key)], "喜欢" + color
+
+    monkeypatch.setattr("app.agent.memory.long_term.extract_long_term_facts", extract)
+    for checkpoint_id, scheduled in (("newer", created), ("older", created - timedelta(minutes=1))):
+        worker = LongTermMemory("user-a", str(tmp_path))
+        worker.load()
+        worker.extract_and_save(None, "fixture", [{"role": "user", "content": "偏好"}], None,
+                                checkpoint_id=checkpoint_id, checkpoint_created_at=scheduled)
+    assert [fact.content for fact in worker.active_facts] == ["紫色"]
+    assert [item["summary"] for item in worker.interaction_summaries] == ["喜欢紫色"]
+    assert worker.has_processed_checkpoint("older")
 
 
 def test_mr14_concurrent_sqlite_merges_do_not_lose_updates():

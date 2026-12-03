@@ -5,8 +5,10 @@
 """
 
 import json
+import os
 import sys
 from pathlib import Path
+from starlette.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -29,7 +31,7 @@ from app.agent.tools.refund import (
     get_return_eligibility as _get_return_eligibility,
     preview_refund as _preview_refund,
 )
-from app.agent.tools.knowledge import search_knowledge as _search_knowledge
+from app.agent.tools.knowledge import search_knowledge as _search_knowledge, start_mcp_reranker_warmup
 from app.agent.tools.context import verify_context_token
 from app.server.auth import AuthError
 
@@ -44,10 +46,20 @@ def _authorized(func, auth_token: str, **kwargs) -> str:
         result = func(context=context, **kwargs)
     return json.dumps(result, ensure_ascii=False)
 
+BIND_HOST = os.getenv("MCP_BIND_HOST", "127.0.0.1")
+
 mcp = (
     MCPServer("ecom-tools") if _MCP_V2
-    else MCPServer("ecom-tools", host="127.0.0.1", port=9123)
+    else MCPServer("ecom-tools", host=BIND_HOST, port=9123)
 )
+_reranker_warmup = None
+
+
+@mcp.custom_route("/health/ready", methods=["GET"])
+async def readiness(request):
+    if _reranker_warmup and _reranker_warmup.is_alive():
+        return JSONResponse({"status": "warming"}, status_code=503)
+    return JSONResponse({"status": "ready"})
 
 
 @mcp.tool()
@@ -71,7 +83,7 @@ def query_product(keyword: str) -> str:
 
 @mcp.tool()
 def search_products(category: str = "", min_price: float = 0, max_price: float = 0, limit: int = 10) -> str:
-    """按类目、价格和数量筛选 SQLite 商品；返回库存和更新时间"""
+    """按类目、价格和数量筛选商品；返回库存和更新时间"""
     return json.dumps(_search_products(category, min_price, max_price, limit), ensure_ascii=False)
 
 
@@ -116,7 +128,8 @@ def search_knowledge(query: str, top_k: int = 3) -> str:
 
 
 if __name__ == "__main__":
+    _reranker_warmup = start_mcp_reranker_warmup()
     if _MCP_V2:
-        mcp.run(transport="streamable-http", host="127.0.0.1", port=9123)
+        mcp.run(transport="streamable-http", host=BIND_HOST, port=9123)
     else:
         mcp.run(transport="streamable-http")

@@ -1,4 +1,4 @@
-"""SQLite 商品表及查询仓储。"""
+"""商品表及查询仓储。"""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from typing import Iterable
 from sqlalchemy import JSON, DateTime, Integer, Numeric, String, Text, cast, event, func, or_
 from sqlalchemy.engine import Engine, create_engine
 from sqlalchemy.engine.url import make_url
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from app.agent.tools.mock_data import PRODUCTS
 from app.config.settings import settings
 
 
@@ -29,7 +29,7 @@ class Product(Base):
     price: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
     stock: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    specs: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    specs: Mapped[dict] = mapped_column(JSON().with_variant(JSONB, "postgresql"), nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )
@@ -57,8 +57,16 @@ class ProductRepository:
         if not database_url:
             raise ValueError("DATABASE_URL 不能为空")
         url = make_url(database_url)
+        if url.get_backend_name() == "postgresql":
+            self.engine = create_engine(
+                url.set(drivername="postgresql+psycopg"),
+                pool_pre_ping=True, pool_size=4, max_overflow=2,
+                connect_args={"connect_timeout": 5},
+                execution_options={"schema_translate_map": {None: "catalog"}},
+            )
+            return
         if url.get_backend_name() != "sqlite":
-            raise ValueError("商品数据库仅支持 SQLite")
+            raise ValueError("商品数据库仅支持 SQLite 或 PostgreSQL")
 
         if url.database and url.database != ":memory:":
             Path(url.database).parent.mkdir(parents=True, exist_ok=True)
@@ -152,8 +160,11 @@ def get_product_repository() -> ProductRepository:
         with _repository_lock:
             if _repository is None:
                 repository = ProductRepository(settings.database_url)
-                repository.create_schema()
-                if repository.count() == 0:
-                    repository.seed(PRODUCTS.values())
+                if repository.engine.dialect.name == "sqlite":
+                    repository.create_schema()
+                    if repository.count() == 0:
+                        from app.agent.tools.mock_data import PRODUCTS
+
+                        repository.seed(PRODUCTS.values())
                 _repository = repository
     return _repository

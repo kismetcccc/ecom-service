@@ -1,0 +1,4 @@
+# manifest.json records hashes of the original bytes, including line endings.
+*.json  -text whitespace=trailing-space,space-before-tab,cr-at-eol
+*.jsonl -text whitespace=trailing-space,space-before-tab,cr-at-eol
+*.tsv   -text whitespace=trailing-space,space-before-tab,cr-at-eol

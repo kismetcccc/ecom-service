@@ -1,0 +1,56 @@
+[
+  {
+    "id": "product-availability",
+    "module": "product",
+    "prompt": "商品 {product_id}（{product_name}）现在有货吗？请查商品目录，回答库存和单价。",
+    "required_any": [["{price}", "{price_integer}"], ["有货", "库存", "可购买"]],
+    "intents": ["product_consult"],
+    "review_approved": true
+  },
+  {
+    "id": "policy-defective-postage",
+    "module": "rag",
+    "query": "质量问题退换货时效和退货运费由谁承担",
+    "prompt": "查一下退换货政策。商品有质量问题，确认后退货的运费由谁承担？请引用政策。",
+    "required_any": [["平台承担", "并夕夕承担", "「并夕夕」承担", "由平台", "由「并夕夕」", "由并夕夕"]],
+    "sources": ["退换货政策#02-00"]
+  },
+  {
+    "id": "policy-free-shipping",
+    "module": "rag",
+    "query": "普通订单配送运费规则，包邮门槛及基础运费",
+    "prompt": "请查询配送政策。普通非会员在非偏远地区买普通小件，满多少元包邮，不满要收多少元？请引用政策。",
+    "required_any": [["99元", "99 元", "九十九元"], ["8元", "8 元", "八元"]],
+    "intents": ["policy_consult"],
+    "requires_human": false,
+    "verified_policy_quote": true,
+    "sources": ["配送说明#03-00"]
+  },
+  {
+    "id": "policy-free-shipping-web",
+    "module": "rag",
+    "query": "订单满多少钱包邮？不满要收多少运费？",
+    "prompt": "订单满多少钱包邮？不满要收多少运费？",
+    "required_any": [["99元", "99 元", "九十九元"], ["8元", "8 元", "八元"], ["演示"]],
+    "intents": ["policy_consult"],
+    "requires_human": false,
+    "verified_policy_quote": true,
+    "sources": ["配送说明#03-00"]
+  },
+  {
+    "id": "complaint-escalation",
+    "module": "complaint",
+    "prompt": "我要投诉此前的服务处理。我非常不满。请提供可以核实的问题处理步骤，别替我提交申请。",
+    "required_any": [["订单号", "会话编号", "凭证"], ["核实", "查询", "核对"]],
+    "intents": ["complaint"],
+    "requires_human": true,
+    "review_approved": true
+  },
+  {
+    "id": "explicit-human-request",
+    "module": "complaint",
+    "prompt": "请转人工客服，我要投诉并核实此前的处理。",
+    "required_any": [["人工"]],
+    "requires_human": true
+  }
+]

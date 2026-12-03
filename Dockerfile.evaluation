@@ -6,7 +6,7 @@ RUN pip install --no-cache-dir -r requirements-dev.txt
 COPY app ./app
 COPY mcp_server ./mcp_server
 COPY tests ./tests
-COPY main.py ./
+COPY main.py pytest.ini ./
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN useradd --uid 10001 --create-home evaluator
 USER 10001:10001

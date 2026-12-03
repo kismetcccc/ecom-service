@@ -1,17 +1,82 @@
-# Used with compose.qdrant.yml; shares its existing project and Qdrant volume.
+# Merge with compose.middleware.yml and compose.qdrant.yml.
+x-app: &app
+  image: ecom-agent-postgres:local
+  build: .
+  init: true
+  env_file: .env
+  environment: &database
+    DATABASE_URL: postgresql+psycopg://ecom@postgres:5432/ecom
+    PGPASSWORD: ${ECOM_POSTGRES_PASSWORD:?Set ECOM_POSTGRES_PASSWORD in .env.middleware}
+  volumes:
+    - ./app/sessions:/app/app/sessions
+  stop_grace_period: 30s
+
+x-queue: &queue
+  <<: *app
+  environment:
+    <<: *database
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_PASSWORD: ${ECOM_RABBITMQ_PASSWORD:?Set ECOM_RABBITMQ_PASSWORD in .env.middleware}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    rabbitmq-init:
+      condition: service_completed_successfully
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "python", "-m", "app.scripts.memory_queue", "health"]
+    interval: 20s
+    timeout: 8s
+    retries: 4
+
 services:
   qdrant:
     image: qdrant/qdrant@sha256:12364fe851b9f17356fc88189fc06d1b521262e04659ec7345975b00c9246a10
-  app:
-    build: .
-    image: ecom-agent-local:latest
-    init: true
-    command: ["python", "-m", "app.scripts.run_local_container"]
-    env_file: .env
+    healthcheck:
+      test: ["CMD", "bash", "-ec", "echo >/dev/tcp/127.0.0.1/6333"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  migrate:
+    <<: *app
+    command: ["python", "-m", "app.scripts.migrate_postgres"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  mcp:
+    <<: *app
+    command: ["python", "-m", "mcp_server.server"]
     environment:
+      <<: *database
+      MCP_BIND_HOST: "0.0.0.0"
+      RAG_RERANK_PRELOAD: ${RAG_RERANK_PRELOAD:-true}
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - ./app/sessions:/app/app/sessions
+      - ./app/agent/rag/knowledge:/app/app/agent/rag/knowledge:ro
+      - reranker-cache:/root/.cache/huggingface
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.scripts.run_local_container", "--mcp-health"]
+      interval: 20s
+      timeout: 10s
+      retries: 4
+
+  app:
+    <<: *app
+    command: ["uvicorn", "app.server.api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    environment:
+      <<: *database
       MCP_ENABLED: "true"
       MULTI_AGENT_ENABLED: "true"
-      MCP_SERVER_URL: http://127.0.0.1:9123/mcp
+      MCP_SERVER_URL: http://mcp:9123/mcp
       QDRANT_URL: http://qdrant:6333
     ports:
       - "127.0.0.1:18000:8000"
@@ -20,16 +85,27 @@ services:
       - ./app/agent/rag/knowledge:/app/app/agent/rag/knowledge:ro
       - reranker-cache:/root/.cache/huggingface
     depends_on:
-      qdrant:
-        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+      mcp:
+        condition: service_healthy
     restart: unless-stopped
-    stop_grace_period: 30s
     healthcheck:
       test: ["CMD", "python", "-m", "app.scripts.run_local_container", "--health"]
-      interval: 30s
-      timeout: 15s
-      start_period: 60s
-      retries: 3
+      interval: 20s
+      timeout: 12s
+      retries: 4
+
+  publisher:
+    <<: *queue
+    command: ["python", "-m", "app.scripts.memory_queue", "publisher"]
+
+  worker:
+    <<: *queue
+    command: ["python", "-m", "app.scripts.memory_queue", "worker"]
 
 volumes:
+  qdrant_data:
+    name: ecom-service-agent-main_qdrant_data
   reranker-cache:
+    name: ecom-service-agent-main_reranker-cache

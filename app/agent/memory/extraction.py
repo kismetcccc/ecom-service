@@ -15,6 +15,7 @@ from openai import OpenAI
 from pydantic import BaseModel, Field, ValidationError
 
 from app.commands import is_control_command
+from app.config.settings import settings
 from app.prompts.memory import LTM_EXTRACTION_PROMPT, STM_EXTRACTION_PROMPT
 
 if TYPE_CHECKING:
@@ -67,6 +68,8 @@ def _extract_json_with_retry(
     user_content: str,
     schema: type[_ExtractionModel],
     max_attempts: int = 3,
+    *,
+    deadline: float | None = None,
 ) -> tuple[_ExtractionModel, dict]:
     """MR-13：严格解析 JSON；格式错误时附带错误信息重试，不保存失败文本。"""
     last_error: Exception | None = None
@@ -74,6 +77,12 @@ def _extract_json_with_retry(
     usage = {"attempts": 0, "prompt_tokens": 0, "completion_tokens": 0}
     started = time.perf_counter()
     for _attempt in range(max_attempts):
+        options = {}
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("短期记忆提取超出本轮预算")
+            options["timeout"] = min(remaining, settings.llm_timeout_seconds)
         usage["attempts"] += 1
         response = client.chat.completions.create(
             model=model,
@@ -82,7 +91,10 @@ def _extract_json_with_retry(
                 {"role": "system", "content": system_prompt + retry_instruction},
                 {"role": "user", "content": user_content},
             ],
+            **options,
         )
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("短期记忆提取超出本轮预算")
         raw = response.choices[0].message.content.strip()
         response_usage = getattr(response, "usage", None)
         usage["prompt_tokens"] += int(
@@ -163,6 +175,7 @@ def extract_short_term_facts(
     telemetry: dict | None = None,
 ) -> list[dict]:
     """MR-06：从最近对话中提取结构化短期记忆事实增量。"""
+    deadline = time.monotonic() + settings.stm_extraction_budget_seconds
     transcript = _build_transcript(recent_messages)
     if not transcript.strip():
         return []
@@ -187,6 +200,7 @@ def extract_short_term_facts(
         # MR-16：对话被序列化为不可信数据字段，避免与提取指令混在同一语义层。
         json.dumps({"untrusted_conversation": transcript}, ensure_ascii=False),
         ShortTermExtraction,
+        deadline=deadline,
     )
     if telemetry is not None:
         telemetry.update(usage)

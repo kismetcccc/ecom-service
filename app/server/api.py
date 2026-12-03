@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import logging
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
 from openai import (
     APIConnectionError,
     APIStatusError,
@@ -21,8 +23,11 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.agent.context_budget import ContextWindowExceeded
 from app.agent.storage import SessionCorruptedError
+from app.chat_progress import PUBLIC_STAGES, stage_listener
 from app.commands import is_control_command
 from app.config.settings import settings
+from app.database import postgres
+from app.identifiers import valid_identifier
 from app.schemas.response import CustomerServiceResponse
 from app.server.middleware import (
     AuthenticationLimitMiddleware,
@@ -30,7 +35,7 @@ from app.server.middleware import (
     RequestContextMiddleware,
     request_id_var,
 )
-from app.server.pool import AgentPool, AgentPoolFull, InvalidSessionId
+from app.server.pool import AgentPool, AgentPoolFull, InvalidSessionId, preload_chat_runtime
 from app.server.auth import AuthError, AuthService
 from app.server.execution import run_blocking
 
@@ -50,6 +55,8 @@ auth_service = AuthService(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    await asyncio.to_thread(preload_chat_runtime)
+
     async def maintain_sessions():
         while True:
             await asyncio.sleep(60)
@@ -89,6 +96,13 @@ class ChatRequest(BaseModel):
     user_id: str = Field(min_length=1, max_length=64)
     session_id: str = Field(default="default", min_length=1, max_length=64)
     message: str = Field(min_length=1, max_length=10000)
+
+    @field_validator("user_id", "session_id")
+    @classmethod
+    def identifier_must_be_valid(cls, value: str) -> str:
+        if not valid_identifier(value):
+            raise ValueError("用户和会话 ID 格式无效")
+        return value
 
     @field_validator("message")
     @classmethod
@@ -347,21 +361,95 @@ async def liveness():
 
 @app.get("/health/ready")
 async def readiness():
+    dependency_checks = "not_performed"
+    if postgres.enabled():
+        def check_database():
+            with postgres.connect() as connection:
+                connection.execute("SELECT 1 FROM sqlite_imports LIMIT 1")
+
+        try:
+            await asyncio.to_thread(check_database)
+        except Exception as error:
+            raise HTTPException(status_code=503, detail="PostgreSQL unavailable") from error
+        dependency_checks = "postgresql"
     return {
         "status": "ready",
-        "dependency_checks": "not_performed",
+        "dependency_checks": dependency_checks,
         "active_sessions": pool.active_sessions,
         "max_sessions": settings.server_max_sessions,
         "capabilities": {"demo_refunds": settings.seed_demo_orders, "simulated_purchases": True},
     }
 
 
-@app.post("/v1/chat", response_model=ChatResponse)
+CHAT_STREAM_TYPE = "application/x-ndjson"
+
+
+class ChatProgressResponse(StreamingResponse):
+    def __init__(self, payload: ChatRequest):
+        self.payload = payload
+        self.events = asyncio.Queue()
+        super().__init__(self._lines(), media_type=CHAT_STREAM_TYPE, headers={
+            "Cache-Control": "no-store", "Vary": "Accept", "X-Accel-Buffering": "no",
+        })
+
+    async def __call__(self, scope, receive, send):
+        # Keep the admission slot until the session operation finishes even if
+        # Starlette stops its streaming iterator on disconnect.
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self._run_turn())
+            try:
+                await super().__call__(scope, receive, send)
+            except ClientDisconnect:
+                pass
+
+    async def _lines(self):
+        event = {"type": "accepted", "mode": "multi" if settings.multi_agent_enabled else "single",
+                 "request_id": request_id_var.get()}
+        while True:
+            yield json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+            if event["type"] in {"final", "error"}:
+                return
+            event = await self.events.get()
+
+    async def _run_turn(self):
+        loop = asyncio.get_running_loop()
+        published = set()
+
+        def progress(stage):
+            if stage in PUBLIC_STAGES and stage not in published:
+                published.add(stage)
+                self.events.put_nowait({"type": "status", "stage": stage})
+
+        token = stage_listener.set(lambda stage: loop.call_soon_threadsafe(progress, stage))
+        try:
+            data = await _complete_chat(self.payload)
+            terminal = {"type": "final", "data": data.model_dump(mode="json")}
+        except HTTPException as exc:
+            terminal = {"type": "error", "status": exc.status_code, "detail": exc.detail,
+                        "request_id": request_id_var.get()}
+        except Exception:
+            logger.exception("聊天流异常 request_id=%s", request_id_var.get())
+            terminal = {"type": "error", "status": 500, "detail": "客服服务暂时不可用",
+                        "request_id": request_id_var.get()}
+        finally:
+            stage_listener.reset(token)
+        loop.call_soon(self.events.put_nowait, terminal)
+
+
+@app.post("/v1/chat", response_model=ChatResponse,
+          responses={200: {"content": {CHAT_STREAM_TYPE: {"schema": {"type": "string"}}}}})
 async def chat(
     payload: ChatRequest,
     authenticated_user: str = Depends(require_authenticated_user),
+    accept: Annotated[str, Header()] = "",
 ):
     enforce_user_scope(authenticated_user, payload.user_id)
+    if accept.strip().lower() == CHAT_STREAM_TYPE:
+        return ChatProgressResponse(payload)
+    return await _complete_chat(payload)
+
+
+async def _complete_chat(payload: ChatRequest) -> ChatResponse:
     try:
         result = await pool.chat(
             payload.user_id, payload.session_id, payload.message

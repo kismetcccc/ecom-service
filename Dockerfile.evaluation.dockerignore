@@ -1,0 +1,18 @@
+# The evaluation image needs the tests excluded by the application image.
+**
+!requirements.txt
+!requirements-dev.txt
+!main.py
+!pytest.ini
+!app/
+!app/**
+!mcp_server/
+!mcp_server/**
+!tests/
+!tests/**
+app/sessions/
+app/sessions/**
+**/__pycache__/
+**/*.pyc
+**/.env
+**/.env.*

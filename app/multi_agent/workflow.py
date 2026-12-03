@@ -16,6 +16,34 @@ from app.schemas.response import SkillExecution, RefundAction
 from app.agent.skills.return_runtime import load_return_skill, execution_snapshot
 
 
+def call_scoped_tool(agents, agent_key, tool, arguments):
+    try:
+        manager = agents[agent_key].tool_manager
+        refresh = getattr(manager, "available_tool_names", None)
+        names = refresh() if callable(refresh) else {
+            item["function"]["name"] for item in manager.tool_definitions
+        }
+        if tool not in names:
+            data = {"success": False, "error_code": "CAPABILITY_UNAVAILABLE"}
+        else:
+            data = json.loads(manager.execute_tool(tool, arguments))
+        if not isinstance(data, dict) or not isinstance(data.get("success"), bool):
+            data = {"success": False, "error_code": "INVALID_TOOL_RESULT"}
+    except Exception:
+        data = {"success": False, "error_code": "UNAVAILABLE"}
+    call_id = "wf-" + uuid4().hex
+    messages = [
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": call_id, "type": "function", "function": {
+                "name": tool, "arguments": json.dumps(arguments, ensure_ascii=False),
+            },
+        }]},
+        {"role": "tool", "tool_call_id": call_id,
+         "content": json.dumps(data, ensure_ascii=False)},
+    ]
+    return data, messages
+
+
 def run_return_workflow(user_input, decision, agents, *, parallel=False, skill_manager=None):
     response, traces = _run_return_workflow(user_input, decision, agents, parallel=parallel, skill_manager=skill_manager)
     if response.skill_execution:
@@ -75,33 +103,6 @@ def _run_return_workflow(user_input, decision, agents, *, parallel=False, skill_
     traces = []
     outcomes = []
 
-    def call(agent_key, tool, arguments):
-        try:
-            manager = agents[agent_key].tool_manager
-            refresh = getattr(manager, "available_tool_names", None)
-            names = refresh() if callable(refresh) else {
-                item["function"]["name"] for item in manager.tool_definitions
-            }
-            if tool not in names:
-                data = {"success": False, "error_code": "CAPABILITY_UNAVAILABLE"}
-            else:
-                data = json.loads(manager.execute_tool(tool, arguments))
-            if not isinstance(data, dict) or not isinstance(data.get("success"), bool):
-                data = {"success": False, "error_code": "INVALID_TOOL_RESULT"}
-        except Exception:
-            data = {"success": False, "error_code": "UNAVAILABLE"}
-        call_id = "wf-" + uuid4().hex
-        messages = [
-            {"role": "assistant", "content": None, "tool_calls": [{
-                "id": call_id, "type": "function", "function": {
-                    "name": tool, "arguments": json.dumps(arguments, ensure_ascii=False),
-                },
-            }]},
-            {"role": "tool", "tool_call_id": call_id,
-             "content": json.dumps(data, ensure_ascii=False)},
-        ]
-        return data, messages
-
     jobs = [
         ("order", "订单核验", "postsale", "query_order", {"order_id": order_id}),
         ("policy", "退换货政策核验", "presale", "search_knowledge",
@@ -109,10 +110,10 @@ def _run_return_workflow(user_input, decision, agents, *, parallel=False, skill_
     ]
     if parallel:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="return-check") as executor:
-            futures = [executor.submit(copy_context().run, call, *job[2:]) for job in jobs]
+            futures = [executor.submit(copy_context().run, call_scoped_tool, agents, *job[2:]) for job in jobs]
             checks = [future.result() for future in futures]
     else:
-        checks = [call(*job[2:]) for job in jobs]
+        checks = [call_scoped_tool(agents, *job[2:]) for job in jobs]
     for job, (data, messages) in zip(jobs, checks):
         valid = data.get("success") is True
         if job[0] == "order":
@@ -137,7 +138,7 @@ def _run_return_workflow(user_input, decision, agents, *, parallel=False, skill_
     prerequisites_ok = all(outcome.status == "verified" for outcome in outcomes)
     eligible = False
     if prerequisites_ok:
-        data, messages = call("postsale", "get_return_eligibility", {"order_id": order_id})
+        data, messages = call_scoped_tool(agents, "postsale", "get_return_eligibility", {"order_id": order_id})
         traces.extend(messages)
         valid = (data.get("success") is True and data.get("order_id") == order_id
                  and isinstance(data.get("eligible"), bool))

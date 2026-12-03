@@ -138,7 +138,7 @@ def test_qdrant_configuration_is_wired_to_knowledge_and_builder(monkeypatch):
     assert "127.0.0.1:6333" in target
 
 
-def test_search_knowledge_handles_backend_outage(monkeypatch):
+def test_search_knowledge_handles_backend_outage(monkeypatch, rag_only_mode):
     class FailingRetriever:
         def search(self, _query, top_k):
             raise ConnectionError("internal qdrant endpoint")
@@ -151,7 +151,7 @@ def test_search_knowledge_handles_backend_outage(monkeypatch):
     assert "internal qdrant endpoint" not in result["error"]
 
 
-def test_search_knowledge_hides_initialization_exception(monkeypatch):
+def test_search_knowledge_hides_initialization_exception(monkeypatch, rag_only_mode):
     def failed_init():
         raise ConnectionError("internal qdrant endpoint")
 
@@ -163,7 +163,7 @@ def test_search_knowledge_hides_initialization_exception(monkeypatch):
     assert "internal qdrant endpoint" not in result["error"]
 
 
-def test_qdrant_outage_uses_compatible_read_only_fallback(monkeypatch):
+def test_qdrant_outage_uses_compatible_read_only_fallback(monkeypatch, rag_only_mode):
     class FallbackRetriever:
         backend = object()
 

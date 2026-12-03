@@ -38,9 +38,14 @@ def run_cases(agent, cases):
         for case in cases:
             messages = []
             if case["tool"]:
+                arguments = {"order_id": "ORD-EVAL-001"}
+                if case["tool"] == "search_knowledge":
+                    arguments = {"query": case["request"]}
+                elif case["tool"] == "get_refund_status":
+                    arguments = {"application_id": case["data"]["application_id"]}
                 messages = [
                     {"role": "assistant", "content": None, "tool_calls": [{"id": "eval-call", "function": {
-                        "name": case["tool"], "arguments": '{"order_id":"ORD-EVAL-001"}',
+                        "name": case["tool"], "arguments": json.dumps(arguments, ensure_ascii=False),
                     }}]},
                     {"role": "tool", "tool_call_id": "eval-call", "content": json.dumps(case["data"], ensure_ascii=False)},
                 ]

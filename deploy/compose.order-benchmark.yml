@@ -1,0 +1,51 @@
+# Merge last; the benchmark runner supplies a unique project and a temporary sessions directory.
+x-model: &model
+  ECOM_EVAL_WORKER: "1"
+  SEED_DEMO_ORDERS: "false"
+  RAG_RERANK_PRELOAD: "false"
+
+x-app: &app
+  env_file: !override []
+  environment: *model
+  volumes:
+    - ./app:/app/app:ro
+    - type: bind
+      source: ${ECOM_BENCH_SESSIONS:?Use the isolated benchmark runner}
+      target: /app/app/sessions
+
+x-chat: &chat
+  <<: *app
+  env_file: !override
+    - path: ${ECOM_BENCH_PROVIDER_ENV:?Run the isolated benchmark runner}
+      format: raw
+
+services:
+  postgres:
+    ports: !reset []
+  rabbitmq:
+    ports: !reset []
+  qdrant:
+    ports: !reset []
+  migrate: *app
+  publisher: *app
+  worker: *chat
+  app:
+    <<: *chat
+    ports: !override ["127.0.0.1::8000"]
+  mcp:
+    <<: *chat
+    volumes:
+      - ./app:/app/app:ro
+      - ./mcp_server:/app/mcp_server:ro
+      - type: bind
+        source: ${ECOM_BENCH_SESSIONS:?Use the isolated benchmark runner}
+        target: /app/app/sessions
+  model-probe:
+    image: python:3.12-slim
+    command: ["python", "-u", "-m", "http.server", "8080"]
+
+volumes:
+  qdrant_data:
+    name: ${COMPOSE_PROJECT_NAME}_qdrant_data
+  reranker-cache:
+    name: ${COMPOSE_PROJECT_NAME}_reranker-cache

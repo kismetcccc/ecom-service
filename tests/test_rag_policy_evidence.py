@@ -38,7 +38,7 @@ def test_missing_catalog_is_draft(tmp_path):
     assert all(c.status == "draft" for c in chunk_markdown_dir(tmp_path))
 
 
-def test_search_filters_ineligible_and_returns_distinct_codes(monkeypatch):
+def test_search_filters_ineligible_and_returns_distinct_codes(monkeypatch, rag_only_mode):
     class FakeRetriever:
         def __init__(self, hits):
             self.hits = hits
@@ -63,7 +63,7 @@ def test_search_filters_ineligible_and_returns_distinct_codes(monkeypatch):
     assert knowledge.search_knowledge("质量问题")["error_code"] == "NO_MATCH"
 
 
-def test_missing_index_does_not_leak_path(monkeypatch):
+def test_missing_index_does_not_leak_path(monkeypatch, rag_only_mode):
     def missing():
         raise FileNotFoundError("C:/secret/internal/kb_index.json")
 

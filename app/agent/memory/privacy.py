@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from app.database import postgres
 
 from cryptography.fernet import Fernet, InvalidToken
 from app.security_keys import load_or_create_key
@@ -80,6 +81,8 @@ class MemoryConsentStore:
 
     def __init__(self, database_path: str):
         self.database_path = Path(database_path)
+        if postgres.enabled():
+            return
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             connection.execute(
@@ -92,7 +95,9 @@ class MemoryConsentStore:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self):
+        if postgres.enabled():
+            return postgres.connect()
         connection = sqlite3.connect(self.database_path, timeout=30)
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=30000")
@@ -108,6 +113,7 @@ class MemoryConsentStore:
 
     def set_granted(self, user_id: str, granted: bool) -> None:
         with self._connect() as connection:
+            postgres.lock(connection, "memory:" + user_id)
             connection.execute(
                 """
                 INSERT INTO memory_consents(user_id, granted) VALUES (?, ?)
@@ -117,3 +123,10 @@ class MemoryConsentStore:
                 """,
                 (user_id, int(granted)),
             )
+            if not granted and postgres.enabled():
+                connection.execute(
+                    "INSERT INTO memory_generations VALUES (?, 1) "
+                    "ON CONFLICT(user_id) DO UPDATE SET generation=memory_generations.generation+1", (user_id,),
+                )
+                connection.execute("DELETE FROM memory_states WHERE user_id=?", (user_id,))
+                connection.execute("DELETE FROM memory_checkpoints WHERE user_id=?", (user_id,))

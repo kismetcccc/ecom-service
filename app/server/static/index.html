@@ -590,7 +590,7 @@
     const intentLabels = {
       delivery_exception: '履约异常诊断',
       order_query: '订单查询', return_request: '退换货', product_consult: '商品咨询',
-      complaint: '投诉', after_sale: '售后服务', promotion: '优惠活动',
+      complaint: '投诉', after_sale: '售后服务', policy_consult: '政策咨询', promotion: '优惠活动',
       account: '账户问题', greeting: '打招呼', other: '其他'
     };
     const $ = id => document.getElementById(id);
@@ -602,6 +602,7 @@
       // MR-05：令牌仅在当前浏览器会话保存，关闭标签页后需要重新登录。
       token: sessionStorage.getItem('xiaofei-token') || '',
       busy: false,
+      chatController: null,
       viewVersion: 0
     };
 
@@ -609,48 +610,116 @@
       return `/v1/sessions/${encodeURIComponent(state.userId)}/${encodeURIComponent(state.sessionId)}${suffix}`;
     }
 
+    const chatStages = {
+      business: '正在处理您的问题', review: '正在核对答复',
+      memory: '正在整理本轮记忆', summary: '正在整理对话摘要', save: '正在保存会话'
+    };
+
+    async function readChatStream(response, onProgress) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8', {fatal: true});
+      let pending = '', accepted = false, final = null;
+      const invalid = () => new Error('答复传输不完整，请先核对会话状态');
+      try {
+        while (true) {
+          const {value, done} = await reader.read();
+          pending += done ? decoder.decode() : decoder.decode(value, {stream: true});
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          if (done && pending) lines.push(pending);
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            let event;
+            try { event = JSON.parse(line); }
+            catch { throw invalid(); }
+            if (!event || typeof event !== 'object') throw invalid();
+            if (!accepted) {
+              if (event.type !== 'accepted') throw invalid();
+              accepted = true;
+              onProgress('请求已接收');
+            } else if (final) {
+              throw invalid();
+            } else if (event.type === 'status' && Object.hasOwn(chatStages, event.stage)) {
+              onProgress(chatStages[event.stage]);
+            } else if (event.type === 'error') {
+              const detail = typeof event.detail === 'string' ? event.detail : '客服暂时无法完成答复';
+              throw new Error(event.request_id && !detail.includes(event.request_id)
+                ? detail + '（请求编号：' + event.request_id + '）' : detail);
+            } else if (event.type === 'final' && typeof event.data?.result?.reply === 'string') {
+              final = event.data;
+            } else {
+              throw invalid();
+            }
+          }
+          if (done) break;
+        }
+        if (!final) throw invalid();
+        return final;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
     async function request(url, options = {}) {
       const requestToken = state.token;
       const requestView = state.viewVersion;
-      const headers = new Headers(options.headers || {});
-      if (state.token && options.auth !== false) {
-        headers.set('Authorization', `Bearer ${state.token}`);
+      const {auth, onProgress, controller = new AbortController(), ...init} = options;
+      const headers = new Headers(init.headers || {});
+      if (state.token && auth !== false) headers.set('Authorization', `Bearer ${state.token}`);
+      if (onProgress && typeof ReadableStream !== 'undefined' && typeof TextDecoder !== 'undefined') {
+        headers.set('Accept', 'application/x-ndjson');
       }
-      // CR-08：超时只结束浏览器等待；退款是否提交仍必须查询核实。
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), url === '/v1/chat' ? 120000 : 20000);
-      let response;
-      try {
-        response = await fetch(url, {...options, headers, signal: controller.signal});
-      } catch (error) {
-        // 浏览器停止等待不等于后端停止；明确区分查询等待与退款写操作。
-        if (error.name === 'AbortError') throw new Error('等待超时，后端可能仍在处理。请勿连续提交；涉及退款时，请先查询退款进度再决定是否重试');
-        throw error;
-      } finally { clearTimeout(timer); }
-      // CR-06：记忆/摘要弹窗同样不能展示旧账户请求返回的数据。
-      if (options.auth !== false && (requestView !== state.viewVersion || requestToken !== state.token)) {
-        throw new Error('会话已切换，已忽略旧请求结果');
+      const deadline = url === '/v1/chat' ? 120000 : 20000;
+      let signal = controller.signal, timer;
+      if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout && AbortSignal.any) {
+        signal = AbortSignal.any([signal, AbortSignal.timeout(deadline)]);
+      } else {
+        timer = setTimeout(() => controller.abort(), deadline);
       }
-      if (!response.ok) {
-        let detail = `请求失败（${response.status}）`;
-        try {
-          const data = await response.json();
-          detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
-        } catch (_) {}
-        if (response.status === 401 && options.auth !== false && state.token === requestToken) {
-          state.token = '';
-          sessionStorage.removeItem('xiaofei-token');
-          sessionStorage.removeItem('xiaofei-token-user');
-          clearScreen();
+      function checkView() {
+        if (auth !== false && (requestView !== state.viewVersion || requestToken !== state.token)) {
+          throw new Error('会话已切换，已忽略旧请求结果');
         }
-        const error = new Error(detail);
-        const requestId = response.headers.get('x-request-id');
-        if (requestId && !detail.includes(requestId)) error.message += `（请求编号：${requestId}）`;
-        error.status = response.status;
-        throw error;
       }
-      if (response.status === 204) return null;
-      return response.json();
+      try {
+        const response = await fetch(url, {...init, headers, signal});
+        checkView();
+        if (!response.ok) {
+          let detail = `请求失败（${response.status}）`;
+          try {
+            const data = await response.json();
+            detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+          } catch (_) {}
+          checkView();
+          if (response.status === 401 && auth !== false) {
+            state.token = '';
+            sessionStorage.removeItem('xiaofei-token');
+            sessionStorage.removeItem('xiaofei-token-user');
+            clearScreen();
+          }
+          const error = new Error(detail);
+          const requestId = response.headers.get('x-request-id');
+          if (requestId && !detail.includes(requestId)) error.message += `（请求编号：${requestId}）`;
+          error.status = response.status;
+          throw error;
+        }
+        if (response.status === 204) return null;
+        let data;
+        if (onProgress && response.headers.get('content-type')?.split(';')[0].trim() === 'application/x-ndjson') {
+          data = await readChatStream(response, label => { checkView(); onProgress(label); });
+        } else {
+          data = await response.json();
+        }
+        checkView();
+        return data;
+      } catch (error) {
+        if (error.name === 'AbortError' || error.name === 'TimeoutError') {
+          throw new Error('等待已结束，后端可能仍在处理。请勿连续提交；涉及退款时，请先查询退款进度', {cause: error});
+        }
+        throw error;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
 
     async function authenticate(mode) {
@@ -773,11 +842,15 @@
             blocked: '答复未通过质检', unavailable: '答复质检暂不可用'
           };
           const reasonLabels = { REVIEW_TIMEOUT: '质检超时', REVIEW_RATE_LIMITED: '质检服务限流', REVIEW_UPSTREAM_ERROR: '质检服务连接异常' };
-          const label = result.quality_review.facts_only && result.quality_review.status === 'skipped'
-            ? '仅展示查询记录，政策与诊断结论待核实'
-            : result.quality_review.facts_only
-            ? `${reasonLabels[result.quality_review.reason_code] || '质检暂不可用'}：已展示查询记录，诊断结论待核实`
-            : reasonLabels[result.quality_review.reason_code] || reviewLabels[result.quality_review.status];
+          const {status, reason_code, facts_only} = result.quality_review;
+          let label = reasonLabels[reason_code] || reviewLabels[status];
+          if (facts_only && status === 'skipped') {
+            label = reason_code === 'VERIFIED_SHIPPING_POLICY'
+              ? '已核对运费原文'
+              : '仅展示查询记录，政策与诊断结论待核实';
+          } else if (facts_only) {
+            label = `${reasonLabels[reason_code] || '质检暂不可用'}：已展示查询记录，诊断结论待核实`;
+          }
           if (label) { review.textContent = label; body.appendChild(review); }
         }
         // MA-08/13：展示多诉求的“已回复/未核实”，不能把回答或建议人工误称为业务已办结。
@@ -869,9 +942,11 @@
     }
 
     function addTyping() {
-      const node = addMessage('assistant', '小飞正在思考');
+      const node = addMessage('assistant', '正在发送');
       node.classList.add('typing');
-      node.querySelector('.bubble').classList.add('dots');
+      const bubble = node.querySelector('.bubble');
+      bubble.classList.add('dots');
+      bubble.setAttribute('role', 'status');
       return node;
     }
 
@@ -880,6 +955,8 @@
       if (!message || state.busy) return;
       if (!state.token) return showToast('请先登录');
       const viewVersion = state.viewVersion;
+      const controller = new AbortController();
+      state.chatController = controller;
       state.busy = true;
       $('send-btn').disabled = true;
       addMessage('user', message);
@@ -893,6 +970,8 @@
         const data = await request('/v1/chat', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
+          controller,
+          onProgress: label => { typing.querySelector('.bubble').textContent = label; },
           body: JSON.stringify({user_id: state.userId, session_id: state.sessionId, message})
         });
         typing.remove();
@@ -906,9 +985,13 @@
         // CR-08：失败保留原问题供用户编辑重试，不自动重复请求。
         if (!$('message').value) $('message').value = message;
       } finally {
-        state.busy = false;
-        $('send-btn').disabled = false;
-        $('message').focus();
+        controller.abort();
+        if (state.chatController === controller) {
+          state.chatController = null;
+          state.busy = false;
+          $('send-btn').disabled = false;
+          $('message').focus();
+        }
       }
     }
 
@@ -1413,6 +1496,12 @@
 
     function clearScreen() {
       state.viewVersion += 1;
+      if (state.chatController) {
+        state.chatController.abort();
+        state.chatController = null;
+        state.busy = false;
+        $('send-btn').disabled = false;
+      }
       $('data-dialog').close();
       $('dialog-body').replaceChildren();
       $('chat').innerHTML = welcomeMarkup;

@@ -9,6 +9,9 @@ COPY constraints.container.txt .
 RUN pip install --no-cache-dir torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu \
     && pip install --no-cache-dir -r requirements.txt -c constraints.container.txt
 
+COPY requirements-postgres.txt .
+RUN pip install --no-cache-dir -r requirements-postgres.txt -c constraints.container.txt
+
 COPY . .
 EXPOSE 8000
 

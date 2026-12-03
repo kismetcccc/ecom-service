@@ -1,4 +1,4 @@
-"""Single SQLite source for demo orders and refund requests.
+"""Storage for demo orders and refund requests.
 
 Mock rows are seeded once for local demonstration. Every lookup is scoped by
 the authenticated user; writes are transactional and idempotent.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+from app.database import postgres
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -29,18 +30,48 @@ _DEMO_OWNERS = {
 }
 
 
+def _document(value):
+    return json.loads(value) if isinstance(value, str) else value
+
+
 def failure(code: str, message: str) -> dict:
     return {"success": False, "error_code": code, "error": message}
+
+
+def seed_demo_orders(conn):
+    for order_id, order in ORDERS.items():
+        updated = int(datetime.fromisoformat(
+            order.get("delivered_at") or order.get("shipped_at") or order["created_at"]
+        ).timestamp())
+        owner = _DEMO_OWNERS[order_id]
+        conn.execute(
+            "INSERT INTO orders(order_id,owner_id,payload,status,updated_at,origin) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(order_id) DO NOTHING",
+            (order_id, owner, json.dumps(order, ensure_ascii=False), order["status"], updated, "demo_seed"),
+        )
+        tracking = order.get("tracking_number")
+        if tracking in LOGISTICS:
+            conn.execute(
+                "INSERT INTO order_logistics(tracking_number,owner_id,payload,updated_at,origin) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(tracking_number) DO NOTHING",
+                (tracking, owner, json.dumps(LOGISTICS[tracking], ensure_ascii=False), updated, "demo_seed"),
+            )
 
 
 class OrderStore:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or settings.order_database_path)
+        if postgres.enabled():
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
     @contextmanager
     def _connect(self):
+        if postgres.enabled():
+            with postgres.connect() as conn:
+                yield conn
+            return
         conn = sqlite3.connect(self.path, timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=10000")
@@ -122,25 +153,12 @@ class OrderStore:
                 "SELECT o.* FROM orders o JOIN purchase_reservations r ON r.order_id=o.order_id "
                 "WHERE o.status='pending_payment' AND o.origin='business'"
             ).fetchall():
-                payload = json.loads(row["payload"])
+                payload = _document(row["payload"])
                 payload.update(status="purchased", payment_status="simulated_paid", purchase_mode="simulation")
                 conn.execute("UPDATE orders SET status='purchased', payload=?, version=version+1, updated_at=? WHERE order_id=? AND status='pending_payment'",
                              (json.dumps(payload, ensure_ascii=False), int(time.time()), row["order_id"]))
             if settings.seed_demo_orders:
-                for order_id, order in ORDERS.items():
-                    updated = int(datetime.fromisoformat(
-                        order.get("delivered_at") or order.get("shipped_at") or order["created_at"]
-                    ).timestamp())
-                    conn.execute(
-                        "INSERT OR IGNORE INTO orders(order_id,owner_id,payload,status,updated_at,origin) VALUES(?,?,?,?,?,?)",
-                        (order_id, _DEMO_OWNERS[order_id], json.dumps(order, ensure_ascii=False), order["status"], updated, "demo_seed"),
-                    )
-                    tracking = order.get("tracking_number")
-                    if tracking and tracking in LOGISTICS:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO order_logistics VALUES(?,?,?,?,?)",
-                            (tracking, _DEMO_OWNERS[order_id], json.dumps(LOGISTICS[tracking], ensure_ascii=False), updated, "demo_seed"),
-                        )
+                seed_demo_orders(conn)
 
     def available_products(self, products: list[dict]) -> list[dict]:
         """Return current sellable inventory without mutating catalog records."""
@@ -155,7 +173,7 @@ class OrderStore:
     def create_order(self, user_id: str, request, repository) -> dict:
         """One transaction owns deduplication, inventory reservation and order creation."""
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            postgres.begin_write(conn, "commerce:write")
             previous = conn.execute(
                 "SELECT * FROM purchase_reservations WHERE owner_id=? AND idempotency_key=?",
                 (user_id, request.idempotency_key),
@@ -166,13 +184,19 @@ class OrderStore:
                         or Decimal(previous["expected_price"]) != request.expected_price):
                     return failure("IDEMPOTENCY_CONFLICT", "该提交凭据已用于其他订单，请重新核对")
                 row = self._row(conn, user_id, previous["order_id"])
-                order = json.loads(row["payload"])
+                order = _document(row["payload"])
                 order["status"] = row["status"]
                 return {"success": True, "order": order, "replayed": True}
 
             # 商品 ID 必须精确匹配；金额由数据库计算，前端金额仅用于检测价格变化。
-            product = next((p for p in repository.search(request.product_id)
-                            if p["product_id"] == request.product_id), None)
+            if postgres.enabled():
+                product = conn.execute(
+                    "SELECT product_id, name, price, stock FROM products WHERE product_id=? FOR UPDATE",
+                    (request.product_id,),
+                ).fetchone()
+            else:
+                product = next((p for p in repository.search(request.product_id)
+                                if p["product_id"] == request.product_id), None)
             if product is None:
                 return failure("NOT_FOUND", "商品不存在，请重新选择")
             price = Decimal(str(product["price"]))
@@ -209,11 +233,11 @@ class OrderStore:
     def cancel_purchase(self, user_id: str, order_id: str) -> dict:
         """Cancel an unshipped simulated purchase and release inventory atomically."""
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            postgres.begin_write(conn, "commerce:write")
             row = self._row(conn, user_id, order_id)
             if row is None:
                 return failure("NOT_FOUND", "未找到该订单")
-            payload = json.loads(row["payload"])
+            payload = _document(row["payload"])
             if (payload.get("purchase_mode") != "simulation"
                     or row["status"] not in {"purchased", "cancelled"} or payload.get("tracking_number")):
                 return failure("INVALID_STATE", "仅未发货的模拟购买订单支持直接取消")
@@ -236,7 +260,7 @@ class OrderStore:
             row = self._row(conn, user_id, order_id)
             if row is None:
                 return failure("NOT_FOUND", "未找到该订单，请核实订单号")
-            order = json.loads(row["payload"])
+            order = _document(row["payload"])
             order.pop("user", None)
             order["status"] = row["status"]
             return {
@@ -256,7 +280,7 @@ class OrderStore:
             ).fetchall()
         orders = []
         for row in rows:
-            payload = json.loads(row["payload"])
+            payload = _document(row["payload"])
             orders.append({
                 "order_id": row["order_id"],
                 "status": row["status"],
@@ -270,7 +294,7 @@ class OrderStore:
             "success": True,
             "count": len(orders),
             "orders": orders,
-            "source": "sqlite",
+            "source": postgres.database_source(),
         }
 
     def query_logistics(self, user_id: str, order_id: str) -> dict:
@@ -289,7 +313,7 @@ class OrderStore:
             return failure("NOT_FOUND", "暂无物流轨迹")
         return {
             "success": True,
-            "logistics": json.loads(row["payload"]),
+            "logistics": _document(row["payload"]),
             "source": row["origin"],
             "as_of": row["updated_at"],
         }
@@ -297,11 +321,11 @@ class OrderStore:
     @staticmethod
     def _can_apply(row: sqlite3.Row) -> bool:
         if row["status"] == "purchased":
-            return json.loads(row["payload"]).get("purchase_mode") == "simulation"
+            return _document(row["payload"]).get("purchase_mode") == "simulation"
         if row["status"] not in {"pending", "shipped", "delivered"}:
             return False
         if row["status"] == "delivered":
-            delivered = json.loads(row["payload"]).get("delivered_at")
+            delivered = _document(row["payload"]).get("delivered_at")
             # Beyond seven days, quality claims require evidence and manual review.
             if not delivered:
                 return False
@@ -329,13 +353,14 @@ class OrderStore:
         if not reason.strip() or len(reason) > 500:
             return failure("INVALID_ARGUMENT", "请填写 1 至 500 字的退款原因")
         with self._connect() as conn:
+            postgres.lock(conn, "commerce:write")
             conn.execute("DELETE FROM refund_previews WHERE expires_at<? OR used=1", (int(time.time()),))
             row = self._row(conn, user_id, order_id)
             if row is None:
                 if not settings.seed_demo_orders:
                     return failure("UNAVAILABLE", "仅支持当前账号的模拟购买退款，正式售后接口尚未配置")
                 return failure("NOT_FOUND", "未找到该订单，请核实订单号")
-            simulated = json.loads(row["payload"]).get("purchase_mode") == "simulation"
+            simulated = _document(row["payload"]).get("purchase_mode") == "simulation"
             if not settings.seed_demo_orders and not simulated:
                 return failure("UNAVAILABLE", "正式售后接口尚未配置，无法提交退款申请")
             if not self._can_apply(row):
@@ -355,7 +380,7 @@ class OrderStore:
                    VALUES(?,?,?,?,?,?,?)""",
                 (token, user_id, order_id, reason.strip(), row["version"], expires, json.dumps(snapshot)),
             )
-            order = json.loads(row["payload"])
+            order = _document(row["payload"])
         return {
             "success": True,
             "preview_token": token,
@@ -371,6 +396,13 @@ class OrderStore:
     def confirm_preview(self, user_id: str, preview_token: str) -> dict:
         """Only the authenticated confirmation endpoint invokes this method."""
         with self._connect() as conn:
+            postgres.lock(conn, "commerce:write")
+            completed = conn.execute(
+                "SELECT order_id FROM refunds WHERE owner_id=? AND idempotency_key=?",
+                (user_id, preview_token),
+            ).fetchone()
+            if completed:
+                return {"success": True, "order_id": completed["order_id"]}
             preview = conn.execute(
                 "SELECT * FROM refund_previews WHERE token=? AND owner_id=?",
                 (preview_token, user_id),
@@ -380,7 +412,7 @@ class OrderStore:
             row = self._row(conn, user_id, preview["order_id"])
             if row is None or row["version"] != preview["order_version"]:
                 return failure("ORDER_CHANGED", "订单状态已变化，请重新核实")
-            snapshot = json.loads(preview["skill_context"])
+            snapshot = _document(preview["skill_context"])
             if snapshot and snapshot.get("state") != "disabled":
                 snapshot["state"] = "confirmed"
             conn.execute("UPDATE refund_previews SET confirmed=1,skill_context=? WHERE token=?", (json.dumps(snapshot), preview_token))
@@ -392,7 +424,7 @@ class OrderStore:
         if idempotency_key != preview_token:
             return failure("INVALID_ARGUMENT", "幂等标识必须与确认凭据绑定")
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            postgres.begin_write(conn, "commerce:write")
             existing = conn.execute(
                 "SELECT * FROM refunds WHERE owner_id=? AND idempotency_key=?",
                 (user_id, idempotency_key),
@@ -418,7 +450,7 @@ class OrderStore:
             ).fetchone()
             if duplicate:
                 return failure("ALREADY_PROCESSING", "该订单已有退款申请")
-            payload = json.loads(row["payload"])
+            payload = _document(row["payload"])
             simulated = payload.get("purchase_mode") == "simulation"
             if not settings.seed_demo_orders and not simulated:
                 return failure("UNAVAILABLE", "正式售后接口尚未配置，无法提交退款申请")
@@ -430,7 +462,7 @@ class OrderStore:
                 payload["payment_status"] = "simulated_refunded"
             application_id = "RF-" + secrets.token_hex(8).upper()
             now = int(time.time())
-            snapshot = json.loads(preview["skill_context"])
+            snapshot = _document(preview["skill_context"])
             if snapshot and snapshot.get("state") != "disabled":
                 snapshot["state"] = "submitted"
             conn.execute(
@@ -465,7 +497,7 @@ class OrderStore:
             "application_id": row["application_id"],
             "order_id": row["order_id"],
             "status": row["status"],
-            "skill_execution": json.loads(row["skill_context"]),
+            "skill_execution": _document(row["skill_context"]),
             "created_at": row["created_at"],
         }
 

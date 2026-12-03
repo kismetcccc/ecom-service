@@ -8,23 +8,26 @@
 5. LLM judge — 好回复质量≥3、忠实回复无幻觉、编造回复判幻觉
 6. Evaluator 双层 — 同时产出过程得分与结果得分；--no-judge 时 judge 维度为 None
 
-用法：python3 tests/test_evaluation.py
+离线运行：python -m pytest tests/test_evaluation.py
+在线运行：python -m pytest tests/test_evaluation.py -m live_model
 """
 
+import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from openai import OpenAI  # noqa: E402
+import pytest  # noqa: E402
 
 from app.config.settings import settings  # noqa: E402
 from app.evaluation import metrics  # noqa: E402
 from app.evaluation.dataset import EvalCase, load_dataset  # noqa: E402
 from app.evaluation.evaluator import Evaluator  # noqa: E402
+from app.evaluation.fixtures import load_tool_fixtures  # noqa: E402
 from app.evaluation.sandbox import Sandbox  # noqa: E402
-from app.evaluation.trace import ToolObservation  # noqa: E402
+from app.evaluation.trace import LLMCallRecord, RunTrace, ToolObservation  # noqa: E402
 from app.schemas.response import CustomerServiceResponse, IntentType  # noqa: E402
 from app.agent.chat import EcomAgent  # noqa: E402
 
@@ -40,8 +43,23 @@ def _fail(msg: str):
     sys.exit(1)
 
 
-def _client() -> OpenAI:
-    return OpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
+@pytest.fixture
+def order_scenario(tmp_path, script_agent):
+    order_id = "ORD-20240115-001"
+    arguments = {"order_id": order_id}
+    fixture = tmp_path / "tools.json"
+    fixture.write_text(json.dumps([{
+        "name": "query_order", "arguments": arguments,
+        "result": {"success": True, "order": {"order_id": order_id, "product_name": "Nike"}},
+    }]), encoding="utf-8")
+    script_agent("您的订单商品是 Nike。", "order_query", tool="query_order", arguments=arguments)
+    sandbox = Sandbox(tmp_root=str(tmp_path), tool_executor=load_tool_fixtures(fixture))
+    case = EvalCase(
+        id="eval_order", description="查询订单", turns=[f"请调用 query_order 查询订单 {order_id} 的商品。"],
+        expected_intent="order_query", expected_keywords=["Nike"], expected_tools=["query_order"],
+        min_tool_calls=1, max_tokens=8000,
+    )
+    return sandbox, case
 
 
 # ---------- 测试 1：数据集加载 ----------
@@ -121,69 +139,55 @@ def test_metrics_rule_based():
 
 
 # ---------- 测试 3：沙箱采集 ----------
-def test_sandbox_trace():
-    print("\n[3/6] 沙箱采集测试（E2E，需要 API）")
-    sandbox = Sandbox(mode="single")
-    case = EvalCase(
-        id="trace_probe",
-        description="探针：查询订单",
-        turns=["帮我查一下订单 ORD-20240115-001"],
-        expected_tools=["query_order"],
-    )
+def test_sandbox_trace(order_scenario):
+    sandbox, case = order_scenario
     trace = sandbox.run(case)
-
-    if trace.error:
-        _fail(f"沙箱运行异常: {trace.error}")
-
-    if trace.total_tokens > 0:
-        _ok(f"采集到 token 消耗: {trace.total_tokens}")
-    else:
-        _fail("未采集到 token 消耗")
-
-    if trace.num_llm_calls >= 2:
-        _ok(f"采集到 {trace.num_llm_calls} 次 LLM 调用（ReAct + 结构化提取）")
-    else:
-        _fail(f"LLM 调用次数异常: {trace.num_llm_calls}")
-
-    if "query_order" in trace.tool_call_names:
-        _ok(f"采集到工具调用轨迹: {trace.tool_call_names}")
-    else:
-        print(f"  ⚠️  未采集到 query_order（模型决策差异，非致命）: {trace.tool_call_names}")
-
-    if trace.final_response is not None:
-        _ok(f"采集到最终回复: {trace.final_response.reply[:50]}...")
-    else:
-        _fail("未采集到最终回复")
+    assert trace.error is None, trace.error
+    assert trace.num_llm_calls >= 2
+    assert trace.total_tokens > 0
+    assert all(call.success for call in trace.llm_calls)
+    assert "query_order" in trace.tool_call_names
+    observation = next(obs for obs in trace.tool_observations if obs.name == "query_order")
+    assert json.loads(observation.result)["order"]["product_name"] == "Nike"
+    assert trace.final_response is not None
+    assert "nike" in trace.final_response.reply.lower()
 
 
 # ---------- 测试 4：沙箱隔离 ----------
-def test_sandbox_isolation():
-    print("\n[4/6] 沙箱隔离测试（无需 API）")
-    sandbox = Sandbox(mode="single")
+@pytest.mark.parametrize("mode", ["single", "multi"])
+def test_sandbox_isolation(mode, tmp_path, monkeypatch):
+    from app.database import postgres
+    from app.multi_agent.orchestrator import MultiAgentOrchestrator
 
-    p1 = sandbox.session_path_for("case_a")
-    p2 = sandbox.session_path_for("case_b")
-    if p1 != p2:
-        _ok("不同用例的 session 路径独立")
-    else:
-        _fail("session 路径未隔离")
+    sandbox = Sandbox(mode=mode, tmp_root=str(tmp_path))
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "mcp_enabled", True)
+    monkeypatch.setattr(settings, "database_url", "postgresql://unused.invalid/eval")
+    monkeypatch.setattr(settings, "openai_api_key", "fixture")
+    keys = ("memory_enabled", "mcp_enabled", "database_url", "memory_dir",
+            "memory_consent_db_path", "order_database_path")
+    previous = {key: getattr(settings, key) for key in keys}
+    session_paths = []
 
-    agent = sandbox._build_agent(p1)
-    try:
-        if agent.memory_manager.memory_enabled is False:
-            _ok("沙箱构建的 Agent 已关闭记忆（不污染评分）")
-        else:
-            _fail("记忆未关闭，会读 default.json 污染评分")
+    def inspect_turn(agent, _turn):
+        assert not settings.mcp_enabled and not postgres.enabled()
+        assert not agent.memory_manager.memory_enabled
+        managers = sandbox._tool_managers(agent)
+        assert managers
+        for manager in managers:
+            assert not manager._use_mcp
+            assert "recall_user_memory" not in manager.available_tool_names()
+        session_paths.append(Path(agent.session_path))
+        agent.save()
+        return CustomerServiceResponse(intent=IntentType.GREETING, confidence=1.0, reply="您好")
 
-        tool_names = {
-            d["function"]["name"] for d in agent.tool_manager.tool_definitions
-        }
-        if "recall_user_memory" not in tool_names:
-            _ok("关闭记忆时不会向模型暴露 recall_user_memory")
-        else:
-            _fail("关闭记忆后仍暴露 recall_user_memory")
-    finally:
-        sandbox._close_tool_managers(agent)
+    monkeypatch.setattr(EcomAgent if mode == "single" else MultiAgentOrchestrator, "chat", inspect_turn)
+    for case_id in ("case_a", "case_b"):
+        trace = sandbox.run(EvalCase(case_id, "隔离探针", ["你好"]))
+        assert trace.error is None, trace.error
+        assert {key: getattr(settings, key) for key in keys} == previous
+    assert len(set(session_paths)) == 2
+    assert all(path.is_file() and path.is_relative_to(tmp_path) for path in session_paths)
 
 
 def test_structured_output_invariants():
@@ -207,123 +211,83 @@ def test_structured_output_invariants():
 
 
 # ---------- 测试 5：LLM judge ----------
-def test_judges():
-    print("\n[5/6] LLM judge 测试（需要 API）")
-    client = _client()
-    model = settings.model_name
-
-    score, reason = metrics.judge_answer_quality(
-        client, model,
-        "我的订单 ORD-20240115-001 到哪了？",
-        "您的订单已由顺丰速运承运，目前正在上海浦东区派送中，预计很快送达。",
-        ["顺丰"],
+def test_judges(model_client):
+    client = model_client(
+        {"content": '{"score":4,"reason":"承运信息明确"}'},
+        {"content": '{"faithful":true,"reason":"与工具记录一致"}'},
+        {"content": '{"faithful":false,"reason":"承运人和签收状态不匹配"}'},
     )
-    if score >= 3:
-        _ok(f"好回复质量评分 {score:.0f}（{reason}）")
-    else:
-        print(f"  ⚠️  好回复评分偏低 {score:.0f}（模型差异，非致命）: {reason}")
-
+    score, _ = metrics.judge_answer_quality(
+        client, settings.model_name, "我的订单到哪了？",
+        "您的订单由顺丰速运承运，目前运输中。", ["顺丰", "运输中"],
+    )
+    assert score >= 3
     obs = [ToolObservation(
-        name="query_logistics",
-        arguments={"order_id": "ORD-20240115-001"},
-        result='{"success": true, "logistics": {"carrier": "顺丰速运", "status": "in_transit"}}',
+        name="query_logistics", arguments={"order_id": "ORD-20240115-001"},
+        result='{"success":true,"logistics":{"carrier":"顺丰速运","status":"in_transit"}}',
     )]
-    f_faithful, r1 = metrics.judge_faithfulness(
-        client, model, "您的订单正由顺丰速运派送中。", obs
-    )
-    if f_faithful == 1.0:
-        _ok(f"忠实回复判定为无幻觉（{r1}）")
-    else:
-        print(f"  ⚠️  忠实回复被判幻觉（模型差异，非致命）: {r1}")
-
-    f_halluc, r2 = metrics.judge_faithfulness(
-        client, model, "您的订单已由圆通速递签收，签收人为门卫。", obs
-    )
-    if f_halluc == 0.0:
-        _ok(f"编造回复判定为幻觉（{r2}）")
-    else:
-        print(f"  ⚠️  编造回复未被判幻觉（模型差异，非致命）: {r2}")
+    faithful, _ = metrics.judge_faithfulness(client, settings.model_name, "顺丰速运正在运输中。", obs)
+    hallucinated, _ = metrics.judge_faithfulness(client, settings.model_name, "圆通速递已由门卫签收。", obs)
+    assert faithful == 1.0
+    assert hallucinated == 0.0
 
 
 # ---------- 测试 6：Evaluator 双层 ----------
-def test_evaluator_two_tier():
-    print("\n[6/6] Evaluator 双层评分测试（E2E，需要 API）")
+def test_evaluator_two_tier(order_scenario, model_client):
+    sandbox, case = order_scenario
+    judge = model_client(
+        {"content": '{"score":4,"reason":"回答商品名称"}'},
+        {"content": '{"faithful":true,"reason":"符合订单记录"}'},
+        {"content": '{"score":5,"reason":"调用订单工具"}'},
+    )
+    evaluator = Evaluator(sandbox, judge, settings.model_name, use_judge=True)
+    report = evaluator.run_all([case])
+    assert report["summary"]["total"] == 1
+    row = report["cases"][0]
+    assert row["error"] is None, row["error"]
+    assert row["process"]["token_cost"] > 0
+    assert row["process"]["tool_accuracy"] == 1
+    assert row["result"]["keyword_coverage"] == 1
+    assert 0 < row["process"]["process_soundness"] <= 1
+    assert 0 < row["result"]["answer_quality"] <= 1
+    assert row["process"]["process_score"] is not None
+    assert row["result"]["result_score"] is not None
+
+    evaluator = Evaluator(sandbox, None, settings.model_name, use_judge=False)
+    row = evaluator.run_all([case])["cases"][0]
+    assert row["error"] is None, row["error"]
+    assert row["result"]["answer_quality"] is None
+    assert row["result"]["faithfulness"] is None
+    assert row["process"]["process_soundness"] is None
+    assert row["result"]["intent_match"] is not None
+    assert row["process"]["tool_accuracy"] == 1
+
+
+def test_evaluator_aggregates_order_and_greeting(tmp_path, monkeypatch):
     cases = [
-        EvalCase(
-            id="eval_order",
-            description="查询订单",
-            turns=["帮我查一下订单 ORD-20240115-001"],
-            expected_intent="order_query",
-            expected_keywords=["Nike"],
-            expected_tools=["query_order"],
-            min_tool_calls=1,
-            max_tokens=8000,
-        ),
-        EvalCase(
-            id="eval_greeting",
-            description="问候",
-            turns=["你好"],
-            expected_intent="greeting",
-            expected_tools=[],
-            min_tool_calls=0,
-            max_tokens=4000,
-        ),
+        EvalCase("order", "订单", ["查订单"], expected_intent="order_query",
+                 expected_tools=["query_order"], expected_keywords=["Nike"]),
+        EvalCase("greeting", "问候", ["你好"], expected_intent="greeting",
+                 expected_keywords=["您好"]),
     ]
+    order = RunTrace("order", cases[0].turns, final_response=CustomerServiceResponse(
+        intent=IntentType.ORDER_QUERY, confidence=1, reply="商品为 Nike。"),
+        llm_calls=[LLMCallRecord("react", "fixture", 20, 10, 30)],
+        tool_observations=[ToolObservation("query_order", {}, '{"success":true}')])
+    greeting = RunTrace("greeting", cases[1].turns, final_response=CustomerServiceResponse(
+        intent=IntentType.GREETING, confidence=1, reply="您好！"),
+        llm_calls=[LLMCallRecord("react", "fixture", 8, 2, 10)])
 
-    # 含 judge
-    sandbox = Sandbox(mode="single")
-    evaluator = Evaluator(sandbox=sandbox, client=_client(), model=settings.model_name, use_judge=True)
-    report = evaluator.run_all(cases)
-
-    s = report["summary"]
-    if s["total"] == 2:
-        _ok(f"评估 {s['total']} 条用例，通过 {s['passed']}")
-    else:
-        _fail(f"用例数异常: {s['total']}")
-
-    c0 = report["cases"][0]
-    if c0["error"]:
-        _fail(f"订单用例运行异常: {c0['error']}")
-    if c0["process"]["process_score"] is not None and c0["result"]["result_score"] is not None:
-        _ok("订单用例同时产出过程得分与结果得分")
-    else:
-        _fail("缺少过程或结果得分")
-    if c0["process"]["token_cost"] > 0:
-        _ok(f"过程指标采集到 token: {c0['process']['token_cost']}")
-    else:
-        _fail("过程指标未采集到 token")
-
-    # --no-judge 模式
-    sandbox2 = Sandbox(mode="single")
-    evaluator2 = Evaluator(sandbox=sandbox2, client=_client(), model=settings.model_name, use_judge=False)
-    report2 = evaluator2.run_all([cases[0]])
-    c = report2["cases"][0]
-    if c["result"]["answer_quality"] is None and c["process"]["process_soundness"] is None:
-        _ok("--no-judge 时 LLM judge 维度为 None")
-    else:
-        _fail("--no-judge 时 judge 维度不应有值")
-    if c["result"]["intent_match"] is not None or c["process"]["tool_accuracy"] is not None:
-        _ok("--no-judge 时代码规则维度仍正常计算")
-    else:
-        _fail("--no-judge 时代码规则维度缺失")
-
-
-def main():
-    print("=" * 60)
-    print("  第 9 期 Agent 评估体系 · 端到端测试")
-    print("=" * 60)
-
-    test_dataset_load()
-    test_metrics_rule_based()
-    test_sandbox_trace()
-    test_sandbox_isolation()
-    test_judges()
-    test_evaluator_two_tier()
-
-    print("\n" + "=" * 60)
-    print("  全部测试通过")
-    print("=" * 60)
+    sandbox = Sandbox(tmp_root=str(tmp_path))
+    traces = {trace.case_id: trace for trace in (order, greeting)}
+    monkeypatch.setattr(sandbox, "run", lambda case: traces[case.id])
+    report = Evaluator(sandbox, None, "fixture", use_judge=False).run_all(cases)
+    assert report["summary"]["total"] == report["summary"]["passed"] == 2
+    assert report["summary"]["total_tokens"] == 40
+    assert report["summary"]["metric_sample_counts"]["tool_accuracy"] == 1
+    assert [row["case_id"] for row in report["cases"]] == ["order", "greeting"]
+    assert [row["process"]["business_tool_calls"] for row in report["cases"]] == [1, 0]
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

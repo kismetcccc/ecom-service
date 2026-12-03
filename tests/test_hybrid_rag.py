@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -122,6 +123,83 @@ def test_cross_encoder_pairs_batching_sort_and_lazy_reuse(monkeypatch):
         assert result[0].rerank_score == .9
     assert instances == ["test"]
     assert hits[0].score == .03  # Original RRF candidates remain untouched.
+
+
+def test_mcp_prewarm_shares_primary_and_fallback_model_without_blocking(monkeypatch, tmp_path):
+    from app.agent import wiki_runtime
+    from app.agent.rag.reranker import get_reranker
+
+    monkeypatch.setattr(settings, "rag_rerank_preload", True)
+    monkeypatch.setattr(settings, "rag_retrieval_mode", "hybrid")
+    monkeypatch.setattr(settings, "rag_rerank_enabled", True)
+    monkeypatch.setattr(settings, "rag_rerank_model", str(tmp_path))
+    monkeypatch.setattr(wiki_runtime, "read_state", lambda: SimpleNamespace(mode="wiki_first"))
+    model = SimpleNamespace(predict=lambda *args, **kwargs: [.85])
+    loading, release = threading.Event(), threading.Event()
+    loads = []
+
+    def load(self, name, *, local_files_only):
+        loads.append((name, local_files_only))
+        loading.set()
+        assert release.wait(5)
+        return model
+
+    monkeypatch.setattr(CrossEncoderReranker, "_load_model", load)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(nn=SimpleNamespace(Sigmoid=lambda: None)))
+    runner = knowledge.start_mcp_reranker_warmup()
+    hits = [RetrievedChunk(chunk("a", "退款"), .02)]
+    try:
+        assert loading.wait(2)
+        assert runner.is_alive()
+        assert knowledge.start_mcp_reranker_warmup() is runner
+        primary = knowledge._configure_retriever(Embedder(), NumpyBackend(tmp_path / "primary"))
+        fallback = knowledge._configure_retriever(Embedder(), NumpyBackend(tmp_path / "fallback"))
+        assert primary._reranker is fallback._reranker
+        with pytest.raises(RuntimeError, match="正在预热"):
+            fallback._reranker.rerank("退款", hits)
+    finally:
+        release.set()
+        runner.join(5)
+    assert not runner.is_alive()
+    assert fallback._reranker.rerank("退款", hits)[0].rerank_status == "ok"
+    assert loads == [(str(tmp_path), True)]
+    get_reranker.cache_clear()
+
+
+def test_cold_cache_prewarm_skips_network_and_allows_later_retry(monkeypatch):
+    lookups = []
+
+    def missing(name, *, local_files_only):
+        lookups.append((name, local_files_only))
+        raise FileNotFoundError(name)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=missing))
+    reranker = CrossEncoderReranker("uncached/test-model", local_files_only=True)
+    runner = reranker.start_local_warmup()
+    runner.join(5)
+    assert not runner.is_alive() and lookups == [("uncached/test-model", True)]
+    hits = [RetrievedChunk(chunk("a", "退款"), .02)]
+    with pytest.raises(RuntimeError, match="冷却期"):
+        reranker.rerank("退款", hits)
+    # Simulate the cooldown expiring and the operator supplying the weights.
+    monkeypatch.setattr(reranker, "_retry_at", 0.)
+    monkeypatch.setattr(reranker, "_load_model", lambda *a, **kw: SimpleNamespace(predict=lambda *a, **kw: [.7]))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(nn=SimpleNamespace(Sigmoid=lambda: None)))
+    assert reranker.rerank("退款", hits)[0].rerank_status == "ok"
+
+
+@pytest.mark.parametrize(("enabled", "routing", "retrieval", "rerank"), [
+    (False, "rag", "hybrid", True), (True, "wiki", "hybrid", True),
+    (True, "wiki_first", "dense", True), (True, "rag", "hybrid", False),
+])
+def test_mcp_prewarm_skips_unused_model(monkeypatch, enabled, routing, retrieval, rerank):
+    from app.agent import wiki_runtime
+    monkeypatch.setattr(settings, "rag_rerank_preload", enabled)
+    monkeypatch.setattr(settings, "rag_rerank_enabled", rerank)
+    monkeypatch.setattr(settings, "rag_retrieval_mode", retrieval)
+    monkeypatch.setattr(wiki_runtime, "read_state", lambda: SimpleNamespace(mode=routing))
+    monkeypatch.setattr(CrossEncoderReranker, "start_local_warmup", lambda self: pytest.fail("unneeded model load"))
+    assert knowledge.start_mcp_reranker_warmup() is None
 
 
 @pytest.mark.parametrize("scores", [[float("nan")], [], [2.]])

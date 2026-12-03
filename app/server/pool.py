@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from importlib import import_module
+import logging
 import os
 import time
 import weakref
@@ -11,10 +13,14 @@ from pathlib import Path
 from typing import Callable, Protocol, TypeVar
 
 from app.config.settings import settings
+from app.agent.storage import delete_session, session_exists
+from app.database import postgres
 from app.identifiers import valid_identifier
 from app.server.execution import run_blocking
+from app.server.middleware import request_id_var
 
 _T = TypeVar("_T")
+_latency_logger = logging.getLogger("uvicorn.error.chat_latency")
 
 
 class AgentLike(Protocol):
@@ -54,15 +60,30 @@ def validate_identifier(value: str, field: str) -> str:
     return value
 
 
-def default_agent_factory(session_path: str, user_id: str) -> AgentLike:
+def _configured_agent_class():
     if settings.multi_agent_enabled:
         from app.multi_agent.orchestrator import MultiAgentOrchestrator
 
-        return MultiAgentOrchestrator(session_path=session_path, user_id=user_id)
+        return MultiAgentOrchestrator
 
     from app.agent.chat import EcomAgent
 
-    return EcomAgent(session_path=session_path, user_id=user_id)
+    return EcomAgent
+
+
+def preload_chat_runtime() -> None:
+    """Import the selected runtime before readiness without creating a session."""
+    _configured_agent_class()
+    if settings.mcp_enabled:
+        try:
+            import_module("app.mcp_client.pool")
+        except ImportError:
+            # ToolManager owns capability discovery and its normal fallback.
+            _latency_logger.warning("MCP client dependencies unavailable at startup")
+
+
+def default_agent_factory(session_path: str, user_id: str) -> AgentLike:
+    return _configured_agent_class()(session_path=session_path, user_id=user_id)
 
 
 class AgentPool:
@@ -90,9 +111,16 @@ class AgentPool:
 
     async def chat(self, user_id: str, session_id: str, message: str):
         path = self.session_path(user_id, session_id)
+        started = time.monotonic()
         lock = await self._get_user_lock(user_id)
         async with lock:
+            acquired = time.monotonic()
             entry = await self._get_or_create(user_id, session_id, path)
+            ready = time.monotonic()
+            _latency_logger.info(
+                "chat_admission request_id=%s user_lock_ms=%.1f session_setup_ms=%.1f",
+                request_id_var.get(), (acquired - started) * 1000, (ready - acquired) * 1000,
+            )
             result = await run_blocking(entry.agent.chat, message)
             entry.last_used = time.monotonic()
             return result
@@ -110,8 +138,8 @@ class AgentPool:
                 return True
 
             path = self.session_path(user_id, session_id)
-            if path.exists():
-                await asyncio.to_thread(path.unlink)
+            if await asyncio.to_thread(session_exists, path):
+                await asyncio.to_thread(delete_session, str(path))
                 return True
             return False
 
@@ -156,7 +184,7 @@ class AgentPool:
             existed = memory.exists()
             memory.reset()
             checkpoint_dir = Path(settings.memory_dir) / "checkpoints" / user_id
-            for path in checkpoint_dir.glob("*.json") if checkpoint_dir.exists() else []:
+            for path in checkpoint_dir.glob("*.json") if not postgres.enabled() and checkpoint_dir.exists() else []:
                 path.unlink(missing_ok=True)
                 existed = True
             return existed
@@ -168,6 +196,12 @@ class AgentPool:
         validate_identifier(user_id, "user_id")
         lock = await self._get_user_lock(user_id)
         async with lock:
+            if postgres.enabled():
+                from app.agent.memory.privacy import MemoryConsentStore
+
+                store = MemoryConsentStore(settings.memory_consent_db_path)
+                await asyncio.to_thread(store.set_granted, user_id, granted)
+                return
             async with self._registry_lock:
                 entries = [
                     entry for (entry_user, _), entry in self._entries.items()
@@ -321,11 +355,14 @@ class AgentPool:
         key = (user_id, os.path.normcase(session_id))
         async with self._registry_lock:
             existing = self._entries.get(key)
-            if existing is not None:
-                return existing
-            if len(self._entries) + len(self._pending) >= self.max_sessions:
-                raise AgentPoolFull("活跃会话数已达到上限")
-            self._pending.add(key)
+            if existing is None:
+                if len(self._entries) + len(self._pending) >= self.max_sessions:
+                    raise AgentPoolFull("活跃会话数已达到上限")
+                self._pending.add(key)
+        if existing is not None:
+            if postgres.enabled():
+                await asyncio.to_thread(existing.agent.memory_manager.refresh_long_term)
+            return existing
 
         try:
             agent = await asyncio.to_thread(

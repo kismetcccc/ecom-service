@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 from typing import Optional
 
@@ -9,15 +10,14 @@ from app.config.openai_client import create_openai_client
 from app.config.settings import settings
 from app.console import safe_print
 from app.prompts.customer_service import SYSTEM_PROMPT
-from app.prompts.response_extraction import (
-    STRUCTURED_RESPONSE_JSON_PROMPT,
-    STRUCTURED_RESPONSE_PROMPT,
-)
-from app.schemas.response import CustomerServiceResponse, IntentType
+from app.chat_progress import publish_stage
+from app.prompts.response_extraction import STRUCTURED_RESPONSE_PROMPT
+from app.schemas.response import CustomerServiceResponse, IntentType, ResponseMetadata
 from app.agent.tools.manager import ToolManager
 from app.agent.tools.trace import action_summary, result_summary
 from app.agent.memory.session_service import MemorySessionClientMixin
 from app.agent.rag.evidence import attach_knowledge_evidence
+from app.server.middleware import request_id_var
 
 
 class EcomAgent(MemorySessionClientMixin):
@@ -256,6 +256,7 @@ class EcomAgent(MemorySessionClientMixin):
         self, user_input: str, text: str,
     ) -> CustomerServiceResponse:
         """结合用户原话和最终回复提取结构化元数据。"""
+        publish_stage("metadata")
         try:
             response = self.client.beta.chat.completions.parse(
                 model=self.model,
@@ -270,41 +271,22 @@ class EcomAgent(MemorySessionClientMixin):
                     },
                 ],
                 temperature=0.0,
-                response_format=CustomerServiceResponse,
+                response_format=ResponseMetadata,
+                timeout=min(settings.response_metadata_timeout_seconds, settings.llm_timeout_seconds),
             )
-            result = response.choices[0].message.parsed
+            labels = response.choices[0].message.parsed
+            result = CustomerServiceResponse(reply=text, **labels.model_dump())
             return self._enforce_structured_invariants(result, user_input, text)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "chat_metadata_fallback request_id=%s error_type=%s", request_id_var.get(), type(exc).__name__,
+            )
             # 结构化标签属于辅助信息，失败时本地降级，不再追加一次模型请求。
             return self._enforce_structured_invariants(
                 CustomerServiceResponse(intent=IntentType.OTHER, confidence=0.0,
                                         reply=text, requires_human=True),
                 user_input, text,
             )
-
-    def _extract_structured_fallback(
-        self, user_input: str, text: str,
-    ) -> CustomerServiceResponse:
-        """当 response_format 不被 API 支持时，用 prompt 引导 JSON 输出。"""
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": STRUCTURED_RESPONSE_JSON_PROMPT,
-                },
-                {
-                    "role": "user",
-                    "content": f"用户原始输入：\n{user_input}\n\n客服回复：\n{text}",
-                },
-            ],
-            temperature=0.0,
-        )
-        raw = response.choices[0].message.content.strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-        result = CustomerServiceResponse.model_validate_json(raw)
-        return self._enforce_structured_invariants(result, user_input, text)
 
     @staticmethod
     def _enforce_structured_invariants(
