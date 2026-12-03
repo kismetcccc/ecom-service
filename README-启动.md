@@ -7,13 +7,13 @@
 1. 打开 **Docker Desktop**，等待引擎运行。
 2. 保留根目录的 `.env` 和 `.env.middleware`。如果还没有中间件密码文件，可复制 `deploy/middleware.env.example` 并填写两个独立密码。首次迁移前停止旧的聊天后端、MCP 和其他 SQLite 写入进程。
 3. 双击根目录 **`start-local.cmd`**。首次会下载 Python 镜像并安装依赖，耗时较长；后续使用构建缓存。
-4. 启动检查成功后自动打开 **http://127.0.0.1:18000/**，使用原账号登录。
+4. 启动检查成功后自动打开 **http://127.0.0.1:18000/**。新安装请先注册，迁移后可使用原账号登录。
 5. 结束使用时双击 **`stop-local.cmd`**，停止 Web/API、MCP 和任务进程。PostgreSQL、RabbitMQ 和 Qdrant 继续运行。
 
-FastAPI 应用直接提供 Web 页面和 HTTP API。MCP、Qdrant、PostgreSQL、RabbitMQ、outbox 发布器和记忆 worker 分别运行在自己的容器中。首次启动由迁移容器建表、备份并导入旧数据，成功退出后才启动应用。
+FastAPI 应用直接提供 Web 页面和 HTTP API。MCP、Qdrant、PostgreSQL、RabbitMQ、outbox 发布器和记忆 worker 分别运行在自己的容器中。首次启动由迁移容器建表。对于全新的数据目录，迁移容器写入内置商品，并按 `SEED_DEMO_ORDERS` 设置初始化演示订单。若目录中已有 SQLite 数据，迁移容器先检查来源是否齐全，再备份并导入。需要保留旧数据时，应在首次启动前完整放入旧的 `app/sessions`。
 
 - 数据：业务表和已注册账号的 Web 会话由 PostgreSQL 持久化。原 SQLite 库和会话文件保留，迁移快照位于 `app/sessions/.migration-backups/`。现有密钥、RAG 索引和 Wiki 继续通过 `app/sessions` 挂载，Qdrant 复用原有命名卷。
-- 配置：容器读取 `.env`，覆盖 MCP 地址与 Qdrant 地址以适配容器网络，并开启多 Agent/MCP。自定义路径需使用容器可访问的项目相对路径，不能使用 Windows 盘符。
+- 配置：容器读取 `.env`，覆盖 MCP 地址与 Qdrant 地址以适配容器网络，并开启多 Agent/MCP。迁移时使用原有认证、订单、记忆和授权库路径。旧商品库默认取认证库同目录的 `ecom.db`，其他位置可用 `LEGACY_PRODUCT_DATABASE_PATH` 指定。自定义文件需挂载到容器可访问的位置。
 - 更新：修改代码或 `.env` 后重新双击启动脚本，会重新构建并更新容器。不要删除数据卷来解决启动问题。
 - 重启电脑后：Docker Desktop 启动时，未手动停止的容器可按重启策略恢复；也可再次双击脚本。
 

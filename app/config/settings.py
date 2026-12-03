@@ -26,6 +26,7 @@ class Settings(BaseSettings):
 
     # SQLite 商品数据库，无需独立数据库服务。
     database_url: str = "sqlite:///app/sessions/ecom.db"
+    legacy_product_database_path: str = ""
 
     # ReAct 循环
     max_react_steps: int = 5

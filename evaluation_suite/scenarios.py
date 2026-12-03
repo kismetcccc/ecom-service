@@ -205,6 +205,11 @@ def memory(probes, row, case, wait_seconds):
                             if event["event"] == "memory_retrieval" and event["request_id"] == recall_id]
         for event in row["retrieval"]:
             event["elapsed_ms"] = event.pop("latency_ms")
+        check(row, "retrieval_hit_for_this_request",
+              any(event.get("recalled_facts", 0) > 0 for event in row["retrieval"]))
+        other, _ = probes.register()
+        foreign_reply = chat(row, probes, other, "recall", case["recall"])
+        check(row, "other_account_cannot_recall_fact", case["fact"] not in foreign_reply["reply"])
     else:
         check(row, "cross_session_recall_reply", False)
     probes.request("DELETE", memory_path + "/short-term", owner)
@@ -213,6 +218,8 @@ def memory(probes, row, case, wait_seconds):
     probes.request("PUT", consent_path, owner, body={"granted": False})
     revoked = probes.request("GET", fresh, owner)
     check(row, "revoke_removes_visible_long_term", not revoked["long_term_consent"] and not revoked["long_term"])
+    after_revoke = chat(row, probes, owner, "after-revoke", case["recall"])
+    check(row, "new_session_cannot_recall_revoked_fact", case["fact"] not in after_revoke["reply"])
 
 
 def run_case(case_id, module, function, probes, *args):

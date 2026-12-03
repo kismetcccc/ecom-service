@@ -741,6 +741,96 @@ def test_mr20_single_and_multi_agent_share_identical_memory_lifecycle():
     assert single.memory_manager.facts == multi.memory_manager.facts == []
 
 
+@pytest.mark.parametrize("action", ["update", "delete"])
+@pytest.mark.parametrize("edit_time", ["queued", "extracting"])
+def test_late_checkpoint_respects_manual_fact_edits(tmp_path, monkeypatch, action, edit_time):
+    # The same transactional merge runs in the web process and the RabbitMQ worker.
+    user = LongTermMemory("memory-review-user", str(tmp_path))
+    worker = LongTermMemory("memory-review-user", str(tmp_path))
+    def fact(content, key):
+        return MemoryFact(content, "preference", datetime.now().astimezone().isoformat(), memory_key=key)
+
+    color = fact("喜欢蓝色", "color")
+    user.add_facts([color])
+    user.save()
+    checkpoint_created_at = datetime.now().astimezone()
+
+    def edit():
+        if action == "update":
+            user.update_fact(color.id, user.user_id, "喜欢绿色")
+        else:
+            user.delete_fact(color.id, user.user_id)
+
+    if edit_time == "queued":
+        edit()
+    worker.load()
+
+    def extract(*args):
+        if edit_time == "extracting":
+            edit()
+        return [fact("喜欢蓝色", "color"), fact("喜欢阅读", "hobby")], "用户喜欢蓝色"
+
+    monkeypatch.setattr("app.agent.memory.long_term.extract_long_term_facts", extract)
+    outcome = worker.extract_and_save(
+        None, "fixture", [{"role": "user", "content": "记忆测试"}], None,
+        checkpoint_id="old-job", checkpoint_created_at=checkpoint_created_at,
+    )
+    user.load()
+    assert outcome["facts_created"] == 1
+    assert {item.content for item in user.active_facts} == (
+        {"喜欢绿色", "喜欢阅读"} if action == "update" else {"喜欢阅读"}
+    )
+    assert user.has_processed_checkpoint("old-job")
+    assert not user.interaction_summaries
+    assert user.memory_audit[-1]["action"] == action
+
+    new_checkpoint_time = datetime.fromisoformat(user.memory_audit[-1]["timestamp"]) + timedelta(microseconds=1)
+    worker.load()
+    monkeypatch.setattr("app.agent.memory.long_term.extract_long_term_facts",
+                        lambda *args: ([fact("喜欢紫色", "color")], "用户确认喜欢紫色"))
+    worker.extract_and_save(
+        None, "fixture", [{"role": "user", "content": "现在喜欢紫色"}], None,
+        checkpoint_id="new-job", checkpoint_created_at=new_checkpoint_time,
+    )
+    user.load()
+    assert {item.content for item in user.active_facts} == {"喜欢紫色", "喜欢阅读"}
+    assert user.interaction_summaries[-1]["summary"] == "用户确认喜欢紫色"
+
+
+def test_editing_one_fact_preserves_other_sessions_deletion(tmp_path):
+    writer = LongTermMemory("user-a", str(tmp_path))
+    cached = LongTermMemory("user-a", str(tmp_path))
+    now = datetime.now().astimezone().isoformat()
+    color = MemoryFact("喜欢红色", "preference", now)
+    hobby = MemoryFact("喜欢游泳", "preference", now)
+    writer.add_facts([color, hobby])
+    writer.save()
+    cached.load()
+    writer.delete_fact(color.id, "user-a")
+    cached.update_fact(hobby.id, "user-a", "喜欢阅读")
+    writer.load()
+    assert [(f.content, f.status) for f in writer.facts] == [("喜欢红色", "deleted"), ("喜欢阅读", "active")]
+
+
+def test_retried_older_checkpoint_cannot_replace_newer_extracted_preference(tmp_path, monkeypatch):
+    created = datetime.now().astimezone()
+    outputs = iter([("紫色", "color"), ("蓝色", "color")])
+
+    def extract(*args):
+        color, key = next(outputs)
+        return [MemoryFact(color, "preference", created.isoformat(), memory_key=key)], "喜欢" + color
+
+    monkeypatch.setattr("app.agent.memory.long_term.extract_long_term_facts", extract)
+    for checkpoint_id, scheduled in (("newer", created), ("older", created - timedelta(minutes=1))):
+        worker = LongTermMemory("user-a", str(tmp_path))
+        worker.load()
+        worker.extract_and_save(None, "fixture", [{"role": "user", "content": "偏好"}], None,
+                                checkpoint_id=checkpoint_id, checkpoint_created_at=scheduled)
+    assert [fact.content for fact in worker.active_facts] == ["紫色"]
+    assert [item["summary"] for item in worker.interaction_summaries] == ["喜欢紫色"]
+    assert worker.has_processed_checkpoint("older")
+
+
 def test_mr14_concurrent_sqlite_merges_do_not_lose_updates():
     runtime_dir = Path("app/sessions/test_memory_requirements_mr14")
     shutil.rmtree(runtime_dir, ignore_errors=True)

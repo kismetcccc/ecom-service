@@ -24,4 +24,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: node --test tests/frontend_review.test.cjs tests/quality_dashboard.test.cjs
+      - name: Run all offline Python and frontend regression tests
+        run: python -m evaluation_suite.run --mode offline --output reports/regression-ci.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-regression
+          path: reports/regression-ci.json

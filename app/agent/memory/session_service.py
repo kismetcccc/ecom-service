@@ -70,10 +70,13 @@ class MemorySessionService:
             result = self.owner._execute_mode_turn(user_input)
             review = getattr(result, "quality_review", None)
             verified_read = getattr(review, "reason_code", "") == "DETERMINISTIC_ORDER_READ"
+            memory_read = any(
+                step.reason_code == "PERSONAL_MEMORY_READ" for step in getattr(result, "task_outcomes", [])
+            )
             recent = self.owner.raw_messages[-6:]
             if verified_read:
                 self.owner.memory_manager.update_short_term(recent, verified_order_read=True)
-            else:
+            elif not memory_read:
                 self.owner.memory_manager.update_short_term(recent)
             self.owner.raw_messages.append({
                 "role": "assistant",
@@ -101,11 +104,12 @@ class MemorySessionService:
                         request_id_var.get(), type(exc).__name__,
                     )
             publish_stage("save")
-            staged_checkpoint = self.owner.memory_manager.stage_long_term_checkpoint(
-                self.owner.raw_messages,
-                self.owner.summary,
-                self.owner.session_path,
-            )
+            if not memory_read:
+                staged_checkpoint = self.owner.memory_manager.stage_long_term_checkpoint(
+                    self.owner.raw_messages,
+                    self.owner.summary,
+                    self.owner.session_path,
+                )
             if isinstance(staged_checkpoint, Checkpoint):
                 self.save(checkpoint=staged_checkpoint)
             else:

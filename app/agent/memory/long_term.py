@@ -64,6 +64,7 @@ class MemoryFact:
     source_message_id: str = ""
     evidence: str = ""
     extraction_model: str = ""
+    source_checkpoint_at: str = ""
 
     def __post_init__(self) -> None:
         if not self.updated_at:
@@ -97,6 +98,7 @@ class LongTermMemory:
         self.retrieval_top_k = max(1, retrieval_top_k)
         self.last_retrieval_count = 0
         self.facts: list[MemoryFact] = []
+        self._loaded_facts: dict[str, dict] = {}
         self.interaction_summaries: list[dict] = []
         # MR-03：记录已完成检查点，确保重放任务不会重复写入长期记忆。
         self.processed_checkpoint_ids: list[str] = []
@@ -158,6 +160,7 @@ class LongTermMemory:
                 source_message_id=item.get("source_message_id", ""),
                 evidence=item.get("evidence", ""),
                 extraction_model=item.get("extraction_model", ""),
+                source_checkpoint_at=item.get("source_checkpoint_at", ""),
             )
             self._ensure_lifecycle(fact)
             self.facts.append(fact)
@@ -171,11 +174,11 @@ class LongTermMemory:
         self._prune_interaction_summaries()
         self.processed_checkpoint_ids = data.get("processed_checkpoint_ids", [])
         self.memory_audit = list(data.get("memory_audit", []))[-500:]
+        self._loaded_facts = {fact.id: asdict(fact) for fact in self.facts}
 
-    def save(self, checkpoint_claim: tuple[str, str] | None = None) -> None:
-        """MR-14：在 SQLite 排他事务内与最新状态合并，避免多进程丢更新。"""
-        payload = {
-            "version": 1,
+    def _payload(self) -> dict:
+        return {
+            "version": 2,
             "user_id": self.user_id,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "facts": [asdict(f) for f in self.facts],
@@ -184,9 +187,18 @@ class LongTermMemory:
             "memory_audit": self.memory_audit[-500:],
         }
 
+    def _changes(self) -> dict:
+        payload = self._payload()
+        if self.storage_version:
+            # Other processes can update unrelated facts after this client loaded them.
+            payload["facts"] = [item for item in payload["facts"] if item != self._loaded_facts.get(item["id"])]
+        return payload
+
+    def save(self, checkpoint_claim: tuple[str, str] | None = None) -> None:
+        """Persist locally edited memory in the account's write transaction."""
         merged, self.storage_version = self.store.merge_and_save(
             self.user_id,
-            payload,
+            self._changes(),
             self.cipher.decrypt_json,
             self.cipher.encrypt_json,
             self._merge_payloads,
@@ -284,12 +296,16 @@ class LongTermMemory:
                 None,
             )
             if same:
+                if same.status == "deleted":
+                    continue
                 # MR-08：再次确认会恢复过期/待确认事实，并从当前时间重新计算 TTL。
                 same.status = "active"
                 same.updated_at = _utc_now().isoformat(timespec="seconds")
                 same.last_verified_at = same.updated_at
                 same.confidence = max(same.confidence, fact.confidence)
                 same.expires_at = self._expiry_for(same.category)
+                if fact.source_checkpoint_at:
+                    same.source_checkpoint_at = fact.source_checkpoint_at
                 continue
             self._ensure_lifecycle(fact)
             if fact.memory_key:
@@ -341,6 +357,7 @@ class LongTermMemory:
         checkpoint_id: str = "",
         source_session: str = "",
         checkpoint_claim: tuple[str, str] | None = None,
+        checkpoint_created_at: datetime | None = None,
     ) -> dict:
         """从会话消息中提取长期记忆事实并保存。"""
         if not messages and not summary:
@@ -349,8 +366,7 @@ class LongTermMemory:
             return {"facts_created": 0, "conflicts": 0}
 
         telemetry: dict = {}
-        before_ids = {fact.id for fact in self.facts}
-        before_superseded = sum(fact.status == "superseded" for fact in self.facts)
+        known_audits = {entry["audit_id"] for entry in self.memory_audit if "audit_id" in entry}
         new_facts, interaction_summary = extract_long_term_facts(
             client, model, messages, summary, self.active_facts, telemetry,
         )
@@ -358,26 +374,56 @@ class LongTermMemory:
         # MR-03：保留事实来源，便于检查点重放、问题追踪和后续审计。
         for fact in new_facts:
             fact.source_session = source_session
+            if checkpoint_created_at is not None:
+                fact.source_checkpoint_at = checkpoint_created_at.isoformat()
 
-        if new_facts:
-            self.add_facts(new_facts)
-        if interaction_summary:
-            self.add_interaction_summary(interaction_summary, checkpoint_id)
-        if checkpoint_id:
-            self.processed_checkpoint_ids.append(checkpoint_id)
+        def apply_extraction(current, pending):
+            # Inference ran outside the transaction. Only apply its new facts
+            # to the current record, never write the worker's pre-inference copy.
+            self._apply_payload(self._merge_payloads(current, pending) if pending else current)
+            if checkpoint_id and self.has_processed_checkpoint(checkpoint_id):
+                telemetry.update(facts_created=0, conflicts=0)
+                return current
+            edits = []
+            for entry in self.memory_audit:
+                if entry.get("audit_id") not in known_audits:
+                    edits.append(entry)
+                elif checkpoint_created_at is not None:
+                    stamp = _parse_time(entry.get("timestamp"))
+                    # Old audit entries have only second precision.
+                    if stamp is None:
+                        continue
+                    cutoff = checkpoint_created_at if stamp.microsecond else checkpoint_created_at.replace(microsecond=0)
+                    if stamp >= cutoff:
+                        edits.append(entry)
+            protected = [record for entry in edits for record in (entry.get("before"), entry.get("after"))
+                         if isinstance(record, dict)]
+            if checkpoint_created_at is not None:
+                # A retry can follow a newer successful job for the same account.
+                protected.extend(asdict(fact) for fact in self.facts
+                                 if (stamp := _parse_time(fact.source_checkpoint_at)) and stamp > checkpoint_created_at)
+            keys = {record["memory_key"] for record in protected if record.get("memory_key")}
+            contents = {record["content"].casefold() for record in protected if record.get("content")}
+            ids = {record.get("id") for record in protected}
+            before_ids = {fact.id for fact in self.facts}
+            before_superseded = sum(fact.status == "superseded" for fact in self.facts)
+            accepted = [fact for fact in new_facts if fact.id not in ids and fact.memory_key not in keys
+                        and fact.content.casefold() not in contents]
+            self.add_facts(accepted)
+            if interaction_summary and not edits and len(accepted) == len(new_facts):
+                self.add_interaction_summary(interaction_summary, checkpoint_id)
+            if checkpoint_id:
+                self.processed_checkpoint_ids.append(checkpoint_id)
+            telemetry["facts_created"] = sum(fact.id not in before_ids for fact in self.facts)
+            telemetry["conflicts"] = max(0, sum(fact.status == "superseded" for fact in self.facts) - before_superseded)
+            return self._payload()
 
-        if checkpoint_claim:
-            self.save(checkpoint_claim)
-        else:
-            self.save()
-        telemetry["facts_created"] = sum(
-            fact.id not in before_ids for fact in self.facts
+        pending = {} if checkpoint_id else self._changes()
+        merged, self.storage_version = self.store.merge_and_save(
+            self.user_id, pending, self.cipher.decrypt_json, self.cipher.encrypt_json, apply_extraction,
+            expected_generation=self.generation, checkpoint_claim=checkpoint_claim,
         )
-        telemetry["conflicts"] = max(
-            0,
-            sum(fact.status == "superseded" for fact in self.facts)
-            - before_superseded,
-        )
+        self._apply_payload(merged)
         return telemetry
 
     def has_processed_checkpoint(self, checkpoint_id: str) -> bool:
@@ -398,7 +444,7 @@ class LongTermMemory:
             "action": action,
             "fact_id": fact.id,
             "actor": actor,
-            "timestamp": _utc_now().isoformat(timespec="seconds"),
+            "timestamp": _utc_now().isoformat(timespec="microseconds"),
             "before": before,
             "after": asdict(fact),
         })
@@ -571,6 +617,8 @@ class LongTermMemory:
         self.interaction_summaries = []
         self.processed_checkpoint_ids = []
         self.memory_audit = []
+        self._loaded_facts = {}
+        self.storage_version = 0
         self.store.delete(self.user_id)
         self.generation = self.store.generation(self.user_id)
         if not postgres.enabled():

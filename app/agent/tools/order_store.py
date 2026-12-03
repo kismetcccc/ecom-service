@@ -38,6 +38,26 @@ def failure(code: str, message: str) -> dict:
     return {"success": False, "error_code": code, "error": message}
 
 
+def seed_demo_orders(conn):
+    for order_id, order in ORDERS.items():
+        updated = int(datetime.fromisoformat(
+            order.get("delivered_at") or order.get("shipped_at") or order["created_at"]
+        ).timestamp())
+        owner = _DEMO_OWNERS[order_id]
+        conn.execute(
+            "INSERT INTO orders(order_id,owner_id,payload,status,updated_at,origin) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(order_id) DO NOTHING",
+            (order_id, owner, json.dumps(order, ensure_ascii=False), order["status"], updated, "demo_seed"),
+        )
+        tracking = order.get("tracking_number")
+        if tracking in LOGISTICS:
+            conn.execute(
+                "INSERT INTO order_logistics(tracking_number,owner_id,payload,updated_at,origin) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(tracking_number) DO NOTHING",
+                (tracking, owner, json.dumps(LOGISTICS[tracking], ensure_ascii=False), updated, "demo_seed"),
+            )
+
+
 class OrderStore:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or settings.order_database_path)
@@ -138,20 +158,7 @@ class OrderStore:
                 conn.execute("UPDATE orders SET status='purchased', payload=?, version=version+1, updated_at=? WHERE order_id=? AND status='pending_payment'",
                              (json.dumps(payload, ensure_ascii=False), int(time.time()), row["order_id"]))
             if settings.seed_demo_orders:
-                for order_id, order in ORDERS.items():
-                    updated = int(datetime.fromisoformat(
-                        order.get("delivered_at") or order.get("shipped_at") or order["created_at"]
-                    ).timestamp())
-                    conn.execute(
-                        "INSERT OR IGNORE INTO orders(order_id,owner_id,payload,status,updated_at,origin) VALUES(?,?,?,?,?,?)",
-                        (order_id, _DEMO_OWNERS[order_id], json.dumps(order, ensure_ascii=False), order["status"], updated, "demo_seed"),
-                    )
-                    tracking = order.get("tracking_number")
-                    if tracking and tracking in LOGISTICS:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO order_logistics VALUES(?,?,?,?,?)",
-                            (tracking, _DEMO_OWNERS[order_id], json.dumps(LOGISTICS[tracking], ensure_ascii=False), updated, "demo_seed"),
-                        )
+                seed_demo_orders(conn)
 
     def available_products(self, products: list[dict]) -> list[dict]:
         """Return current sellable inventory without mutating catalog records."""

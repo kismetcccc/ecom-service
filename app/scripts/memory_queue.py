@@ -69,7 +69,7 @@ def claim(checkpoint_id, claim_token):
     with postgres.connect() as connection:
         row = connection.execute(
             "SELECT user_id, generation, encrypted_payload, status, attempts, "
-            "COALESCE(lease_until>CURRENT_TIMESTAMP, false) FROM memory_checkpoints "
+            "COALESCE(lease_until>CURRENT_TIMESTAMP, false), created_at FROM memory_checkpoints "
             "WHERE checkpoint_id=? FOR UPDATE",
             (checkpoint_id,),
         ).fetchone()
@@ -88,7 +88,7 @@ def claim(checkpoint_id, claim_token):
             "claim_token=?, lease_until=CURRENT_TIMESTAMP + interval '2 minutes' WHERE checkpoint_id=?",
             (claim_token, checkpoint_id),
         )
-        return row[:3]
+        return row[0], row[1], row[2], row[6]
 
 
 def finish_attempt(checkpoint_id, claim_token, *, failed=False):
@@ -117,7 +117,7 @@ def process(checkpoint_id, client):
     job = claim(checkpoint_id, claim_token)
     if not job:
         return
-    user_id, generation, encrypted = job
+    user_id, generation, encrypted, created_at = job
     try:
         memory = LongTermMemory(
             user_id=user_id,
@@ -148,6 +148,7 @@ def process(checkpoint_id, client):
             payload.get("messages", []), payload.get("summary"),
             checkpoint_id=checkpoint_id, source_session=payload.get("source_session", ""),
             checkpoint_claim=(checkpoint_id, claim_token),
+            checkpoint_created_at=created_at,
         )
         # Successful merges finalize the job in the same transaction. This also
         # handles already-processed or empty legacy tasks.
